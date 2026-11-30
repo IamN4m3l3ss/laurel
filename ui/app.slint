@@ -1,0 +1,470 @@
+import { Theme } from "theme.slint";
+import { Btn, IconBtn, Toggle, Select, Field, Chip, Bar, Card, Row, Icon } from "widgets.slint";
+export { Theme }
+
+// kind: 0 toggle, 1 choice, 2 text, 3 button, 4 chip (information only)
+export struct Opt { id: string, label: string, note: string, kind: int, choices: [string], index: int, on: bool, text: string, enabled: bool, action: string, chip: string }
+export struct Group { title: string, note: string, opts: [Opt] }
+export struct Check { key: string, ok: bool, title: string, detail: string, action: string }
+export struct Item { key: string, title: string, detail: string, icon: image, action: string, primary: bool, current: bool }
+export struct SwitchRow { name: string, value: string, doc: string }
+
+// One option: its control chosen by kind.
+component OptView inherits Row {
+    in property <Opt> opt;
+    callback toggled(string, bool);
+    callback chosen(string, int);
+    callback text-done(string, string);
+    callback action(string);
+    label: opt.label;
+    note: opt.note;
+    dim: !opt.enabled;
+    if opt.kind == 0: Toggle { y: (parent.height - self.height) / 2; checked: opt.on; enabled: opt.enabled; toggled(v) => { root.toggled(opt.id, v); } }
+    if opt.kind == 1: Select { width: 150px; y: (parent.height - self.height) / 2; choices: opt.choices; index: opt.index; enabled: opt.enabled; chosen(i) => { root.chosen(opt.id, i); } }
+    if opt.kind == 5: Field { width: 300px; y: (parent.height - self.height) / 2; text: opt.text; enabled: opt.enabled; accepted(t) => { root.text-done(opt.id, t); } }
+    if opt.kind == 2: Field { width: 150px; y: (parent.height - self.height) / 2; text: opt.text; enabled: opt.enabled; accepted(t) => { root.text-done(opt.id, t); } }
+    if opt.kind == 3: Btn { y: (parent.height - self.height) / 2; text: opt.action; primary: true; enabled: opt.enabled; clicked => { root.action(opt.id); } }
+    if opt.kind == 4: Chip { y: (parent.height - self.height) / 2; text: opt.chip; state: opt.on ? "good" : ""; }
+}
+
+component SectionTitle inherits Text {
+    color: Theme.muted; font-size: Theme.small; font-weight: 700; letter-spacing: 0.6px;
+}
+
+component ItemView inherits Rectangle {
+    in property <Item> item;
+    in property <bool> busy: false;
+    callback act(string);
+    min-height: 40px;
+    border-radius: 8px;
+    background: item.current ? Theme.accent-soft : transparent;
+    HorizontalLayout {
+        padding-left: 8px; padding-right: 6px; spacing: 10px;
+        Icon { source: item.icon; tint: Theme.accent; y: (parent.height - self.height) / 2; }
+        VerticalLayout {
+            alignment: center; horizontal-stretch: 1;
+            Text { text: item.title; color: Theme.text; font-size: Theme.normal; overflow: elide; min-width: 0px; }
+            if item.detail != "": Text { text: item.detail; color: Theme.muted; font-size: Theme.small; overflow: elide; min-width: 0px; }
+        }
+        if item.action != "": Btn { y: (parent.height - self.height) / 2; text: item.action; primary: item.primary; enabled: !root.busy; clicked => { root.act(item.key); } }
+    }
+}
+
+// A panel that slides over the right of the window.
+component Sheet inherits Rectangle {
+    in property <string> title;
+    in property <length> panel-width: 620px;
+    callback close();
+    background: #0006;
+    TouchArea { clicked => { root.close(); } }
+    panel := Rectangle {
+        x: root.width - self.width; width: min(root.panel-width, root.width - 40px); height: root.height;
+        background: Theme.window;
+        border-width: 1px; border-color: Theme.border;
+        TouchArea { }  // clicks inside do not close
+        VerticalLayout {
+            HorizontalLayout {
+                padding: 12px; padding-left: 18px; spacing: 8px; height: 54px;
+                Text { text: root.title; color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                IconBtn { icon: @image-url("icons/close.svg"); clicked => { root.close(); } }
+            }
+            Rectangle { height: 1px; background: Theme.border; }
+            Flickable {
+                vertical-stretch: 1;
+                content-height: body.preferred-height;
+                content-width: self.width;
+                body := VerticalLayout { width: parent.width; padding: 16px; spacing: 10px; @children }
+            }
+        }
+    }
+}
+
+export component App inherits Window {
+    title: "Laurel";
+    preferred-width: 1180px; preferred-height: 760px;
+    min-width: 760px; min-height: 520px;
+    max-width: 100000px; max-height: 100000px;
+    background: Theme.window;
+    default-font-family: Theme.font;
+    default-font-size: Theme.normal;
+
+    // top bar
+    in property <[string]> profiles;
+    in-out property <int> profile-index;
+    in property <[string]> presets;
+    in-out property <int> preset-index;
+    in property <string> status-text: "Ready";
+    in property <string> status-state;
+    // banner
+    in property <image> art;
+    in property <bool> has-art;
+    in property <string> game-title;
+    in property <string> game-sub;
+    in property <string> play-text: "Play";
+    in property <bool> play-enabled: true;
+    in property <bool> playing;
+    in property <bool> progress-visible;
+    in property <float> progress-value;
+    in property <string> progress-text;
+    in property <bool> progress-cancellable;
+    in property <bool> busy;
+    // body
+    in property <[Opt]> launch;
+    in property <[Check]> checks;
+    in property <string> update-note;
+    in property <string> fps-big: "—";
+    in property <string> fps-detail: "not running";
+    in property <[string]> recent;
+    // panels
+    in-out property <string> sheet;
+    in property <[Group]> groups;
+    in property <[SwitchRow]> switches;
+    in property <string> switches-note;
+    in property <string> extra-env;
+    in-out property <string> search;
+    in property <bool> preset-custom;
+    in property <[Item]> saves-mine;
+    in property <[Item]> saves-sources;
+    in property <[Item]> saves-backups;
+    in property <[Item]> builds;
+    in property <int> build-index;
+    in-out property <string> b-name;
+    in-out property <string> b-source;
+    in-out property <string> b-exe;
+    in property <string> b-detail;
+    in property <bool> build-removable;
+    in property <string> remove-confirm;
+    in-out property <bool> remove-armed;
+    in property <[Opt]> globals;
+    in property <int> log-tab;
+    in property <string> game-log;
+    in property <string> jobs-log;
+    in property <[Item]> sessions;
+    in property <[Item]> leftovers;
+    in property <string> leftovers-note;
+
+    callback profile-chosen(int);
+    callback preset-chosen(int);
+    callback play();
+    callback stop();
+    callback cancel();
+    callback opened(string);
+    callback opt-toggled(string, bool);
+    callback opt-chosen(string, int);
+    callback opt-text(string, string);
+    callback opt-action(string);
+    callback fix(string);
+    callback searched(string);
+    callback switch-edited(string, string);
+    callback extra-edited(string);
+    callback preset-save(string);
+    callback preset-delete();
+    callback item-act(string, string);  // panel, key
+    callback build-select(int);
+    callback build-save();
+    callback build-remove();
+    callback logs-tab(int);
+    callback open-folder(string);
+
+    VerticalLayout {
+        // ------------------------------------------------------------------ top bar
+        HorizontalLayout {
+            padding: 10px; padding-left: 14px; spacing: 10px; height: 52px;
+            Rectangle {
+                width: 30px;
+                Icon { width: 30px; height: 30px; source: @image-url("icons/laurel-leaves.svg"); tint: Theme.accent; }
+                Icon { width: 30px; height: 30px; source: @image-url("icons/laurel-play.svg"); tint: Theme.text; }
+            }
+            Text { text: "Laurel"; color: Theme.text; font-size: 17px; font-weight: 800; vertical-alignment: center; }
+            Rectangle { width: 6px; }
+            Select { width: 200px; y: (parent.height - self.height) / 2; choices: profiles; index <=> profile-index; enabled: !busy && !playing; chosen(i) => { profile-chosen(i); } }
+            Select { width: 190px; y: (parent.height - self.height) / 2; choices: presets; index <=> preset-index; enabled: !playing; chosen(i) => { preset-chosen(i); } }
+            Rectangle { horizontal-stretch: 1; }
+            Chip { y: (parent.height - self.height) / 2; text: status-text; state: status-state; }
+            IconBtn { icon: @image-url("icons/gear.svg"); label: "Settings"; active: sheet == "settings"; clicked => { sheet = "settings"; opened("settings"); } }
+            IconBtn { icon: @image-url("icons/save.svg"); label: "Saves"; active: sheet == "saves"; clicked => { sheet = "saves"; opened("saves"); } }
+            IconBtn { icon: @image-url("icons/layers.svg"); label: "Builds"; active: sheet == "builds"; clicked => { sheet = "builds"; opened("builds"); } }
+            IconBtn { icon: @image-url("icons/terminal.svg"); label: "Logs"; active: sheet == "logs"; clicked => { sheet = "logs"; opened("logs"); } }
+        }
+
+        // ------------------------------------------------------------------ banner
+        HorizontalLayout { padding-left: 12px; padding-right: 12px; height: 200px;
+        Rectangle {
+            border-radius: 14px;
+            clip: true;
+            background: @linear-gradient(120deg, Theme.accent-soft 0%, Theme.card 100%);
+            if has-art: Image { source: art; width: parent.width; height: parent.height; image-fit: cover; }
+            Rectangle { background: @linear-gradient(180deg, Theme.window.with-alpha(0.05) 0%, Theme.window.with-alpha(0.92) 100%); }
+            Rectangle { background: @linear-gradient(90deg, Theme.window.with-alpha(0.7) 0%, Theme.window.with-alpha(0) 60%); }
+            VerticalLayout {
+                padding: 18px; padding-left: 22px; spacing: 10px;
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: end; horizontal-stretch: 1; spacing: 2px;
+                        Text { text: game-title; color: Theme.text; font-size: 26px; font-weight: 800; overflow: elide; }
+                        Text { text: game-sub; color: Theme.muted.mix(Theme.text, 0.5); font-size: Theme.normal; overflow: elide; }
+                    }
+                    if playing: Btn { y: parent.height - self.height; text: "Stop"; height: 40px; icon: @image-url("icons/stop.svg"); has-icon: true; clicked => { stop(); } }
+                    Btn {
+                        y: parent.height - self.height;
+                        height: 44px; font-size: 16px;
+                        text: play-text; primary: true; enabled: play-enabled;
+                        icon: @image-url("icons/play.svg"); has-icon: true;
+                        clicked => { play(); }
+                    }
+                }
+                if progress-visible: HorizontalLayout {
+                    spacing: 10px; height: 22px;
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: 4px; alignment: center;
+                        Text { text: progress-text; color: Theme.text; font-size: Theme.small; font-weight: 600; overflow: elide; }
+                        Bar { value: progress-value; }
+                    }
+                    if progress-cancellable: Btn { ghost: true; text: "Cancel"; height: 22px; font-size: Theme.small; clicked => { cancel(); } }
+                }
+            }
+        }
+        }
+
+        // ------------------------------------------------------------------ body
+        HorizontalLayout {
+            padding: 12px; spacing: 12px;
+            vertical-stretch: 1;
+            Card {
+                        horizontal-stretch: 3;
+                        min-width: 360px; preferred-width: 0px;
+                VerticalLayout {
+                    padding: 14px; padding-top: 10px; spacing: 0px;
+                    SectionTitle { text: "LAUNCH"; height: 22px; }
+                    Flickable {
+                        vertical-stretch: 1; max-height: 100000px;
+                        content-height: grid.preferred-height;
+                        grid := VerticalLayout {
+                            spacing: 0px;
+                            for o[i] in launch: VerticalLayout {
+                                if i > 0: Rectangle { height: 1px; background: Theme.border.with-alpha(0.6); }
+                                OptView {
+                                    opt: o;
+                                    toggled(id, v) => { opt-toggled(id, v); }
+                                    chosen(id, idx) => { opt-chosen(id, idx); }
+                                    text-done(id, t) => { opt-text(id, t); }
+                                    action(id) => { opt-action(id); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 2;
+                min-width: 320px; preferred-width: 0px;
+                spacing: 12px;
+                Card {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding: 14px; padding-top: 10px; spacing: 2px;
+                        HorizontalLayout {
+                            height: 22px;
+                            SectionTitle { text: "STATUS"; horizontal-stretch: 1; vertical-alignment: center; }
+                            Btn { ghost: true; height: 22px; font-size: Theme.small; text: "Prepare everything"; enabled: !busy && !playing; clicked => { fix("all"); } }
+                        }
+                        if update-note != "": HorizontalLayout {
+                            spacing: 8px; min-height: 34px;
+                            Icon { source: @image-url("icons/refresh.svg"); tint: Theme.accent; y: (parent.height - self.height) / 2; }
+                            Text { text: update-note; color: Theme.text; font-size: Theme.small; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+                            Btn { y: (parent.height - self.height) / 2; text: "Update"; primary: true; enabled: !busy && !playing; clicked => { fix("update"); } }
+                        }
+                        Flickable {
+                            vertical-stretch: 1; max-height: 100000px;
+                            content-height: checklist.preferred-height;
+                            checklist := VerticalLayout {
+                                for c in checks: HorizontalLayout {
+                                    spacing: 8px; min-height: 32px;
+                                    Icon {
+                                        source: c.ok ? @image-url("icons/check.svg") : @image-url("icons/warn.svg");
+                                        tint: c.ok ? Theme.good : Theme.warn;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                    Text { text: c.title; color: Theme.text; font-size: Theme.normal; vertical-alignment: center; width: 92px; }
+                                    Text { text: c.detail; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: 0px; }
+                                    if c.action != "": Btn {
+                                        y: (parent.height - self.height) / 2; height: 24px; font-size: Theme.small;
+                                        text: c.action; primary: !c.ok; ghost: c.ok; enabled: !busy && !playing;
+                                        clicked => { fix(c.key); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Card {
+                    height: 150px;
+                    VerticalLayout {
+                        padding: 14px; padding-top: 10px; spacing: 2px;
+                        SectionTitle { text: "PERFORMANCE"; height: 22px; }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text { text: fps-big; color: Theme.text; font-size: 28px; font-weight: 800; vertical-alignment: center; }
+                            Text { text: fps-detail; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+                        }
+                        for r in recent: Text { text: r; color: Theme.muted; font-size: Theme.small; overflow: elide; }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------- panels
+    if sheet == "settings": Sheet {
+        title: "Settings";
+        close => { sheet = ""; }
+        Field {
+            text <=> search; placeholder: "Search settings and switches…";
+            icon: @image-url("icons/search.svg"); has-icon: true;
+            edited(t) => { searched(t); }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            preset-name := Field { placeholder: "Name for the current settings…"; horizontal-stretch: 1; }
+            Btn { text: "Save as preset"; enabled: preset-name.text != ""; clicked => { preset-save(preset-name.text); preset-name.text = ""; } }
+            Btn { text: "Delete preset"; danger: true; enabled: preset-custom; clicked => { preset-delete(); } }
+        }
+        for g in groups: VerticalLayout {
+            spacing: 0px;
+            SectionTitle { text: g.title; height: 26px; vertical-alignment: bottom; }
+            if g.note != "": Text { text: g.note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+            for o[i] in g.opts: VerticalLayout {
+                if i > 0: Rectangle { height: 1px; background: Theme.border.with-alpha(0.6); }
+                OptView {
+                    opt: o;
+                    toggled(id, v) => { opt-toggled(id, v); }
+                    chosen(id, idx) => { opt-chosen(id, idx); }
+                    text-done(id, t) => { opt-text(id, t); }
+                    action(id) => { opt-action(id); }
+                }
+            }
+        }
+        SectionTitle { text: "ALL SWITCHES"; height: 26px; vertical-alignment: bottom; }
+        Text { text: switches-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+        for s in switches: HorizontalLayout {
+            spacing: 10px; min-height: 34px;
+            VerticalLayout {
+                alignment: center; horizontal-stretch: 1;
+                Text { text: s.name; color: Theme.text; font-size: Theme.normal; overflow: elide; }
+                if s.doc != "": Text { text: s.doc; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+            }
+            Field { width: 120px; y: 2px; text: s.value; placeholder: "not set"; accepted(t) => { switch-edited(s.name, t); } }
+        }
+        Row {
+            label: "More environment"; note: "Anything else, as NAME=value pairs.";
+            Field { width: 260px; y: (parent.height - self.height) / 2; text: extra-env; placeholder: "NAME=value …"; accepted(t) => { extra-edited(t); } }
+        }
+    }
+
+    if sheet == "saves": Sheet {
+        title: "Saves";
+        close => { sheet = ""; }
+        HorizontalLayout {
+            spacing: 8px;
+            Btn { text: "Back up"; clicked => { item-act("saves", "backup"); } }
+            Btn { text: "Export…"; clicked => { item-act("saves", "export"); } }
+            Btn { text: "Import folder…"; clicked => { item-act("saves", "folder"); } }
+            Btn { text: "Import file…"; clicked => { item-act("saves", "file"); } }
+            Rectangle { horizontal-stretch: 1; }
+            Btn { ghost: true; text: "Open folder"; clicked => { open-folder("saves"); } }
+        }
+        SectionTitle { text: "THIS BUILD'S SAVES"; height: 26px; vertical-alignment: bottom; }
+        for it in saves-mine: ItemView { item: it; busy: playing; act(k) => { item-act("mine", k); } }
+        SectionTitle { text: "IMPORT FROM"; height: 26px; vertical-alignment: bottom; }
+        Text { text: "Your saves are backed up first; restore them below."; color: Theme.muted; font-size: Theme.small; }
+        for it in saves-sources: ItemView { item: it; busy: playing; act(k) => { item-act("import", k); } }
+        SectionTitle { text: "BACKUPS"; height: 26px; vertical-alignment: bottom; }
+        for it in saves-backups: ItemView { item: it; busy: playing; act(k) => { item-act("restore", k); } }
+    }
+
+    if sheet == "builds": Sheet {
+        title: "Builds";
+        panel-width: 700px;
+        close => { sheet = ""; }
+        Text {
+            text: "Every build runs on the xmem runtime (its patched RADV, vkd3d-proton and Wine). Put repos in the Laurel folder's repos/ (or link them there): they show up here and are built.";
+            color: Theme.muted; font-size: Theme.small; wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Btn { text: "Open repos folder"; clicked => { open-folder("repos"); } }
+            Btn { text: "Link a repo…"; clicked => { item-act("builds", "link"); } }
+            Btn { text: "Look again"; clicked => { item-act("builds", "rescan"); } }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            gh := Field { placeholder: "https://github.com/someone/some-fork"; horizontal-stretch: 1; }
+            Btn { text: "Add from GitHub"; primary: true; enabled: gh.text != "" && !busy; clicked => { item-act("github", gh.text); gh.text = ""; } }
+        }
+        for it[i] in builds: Rectangle {
+            min-height: 40px;
+            ItemView { item: it; busy: busy || playing; act(k) => { item-act("build", k); } }
+            TouchArea { width: parent.width - 120px; x: 0; clicked => { remove-armed = false; build-select(i); } }
+        }
+        SectionTitle { text: "SELECTED BUILD"; height: 26px; vertical-alignment: bottom; }
+        Text { text: b-detail; color: Theme.muted; font-size: Theme.small; wrap: char-wrap; min-width: 0px; }
+        Row { label: "Name"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-name; } }
+        Row { label: "Source"; note: "The repo folder"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-source; } }
+        Row { label: "Executable"; note: "Only to use one from elsewhere"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-exe; placeholder: "found in the repo"; } }
+        HorizontalLayout {
+            spacing: 8px;
+            Btn { text: "Save"; primary: true; clicked => { build-save(); } }
+            Rectangle { horizontal-stretch: 1; }
+            Btn {
+                text: remove-armed ? remove-confirm : "Remove build";
+                danger: true;
+                enabled: build-removable && !busy && !playing;
+                clicked => {
+                    if remove-armed { build-remove(); remove-armed = false; } else { remove-armed = true; }
+                }
+            }
+        }
+        HorizontalLayout {
+            height: 30px;
+            SectionTitle { text: "CLEAN UP"; vertical-alignment: center; horizontal-stretch: 1; }
+            Btn { text: "Find leftovers"; clicked => { item-act("clean", "find"); } }
+        }
+        Text { text: leftovers-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+        for it in leftovers: ItemView { item: it; busy: busy || playing; act(k) => { item-act("clean", k); } }
+        SectionTitle { text: "LAUREL"; height: 26px; vertical-alignment: bottom; }
+        for o in globals: OptView {
+            opt: o;
+            toggled(id, v) => { opt-toggled(id, v); }
+            chosen(id, idx) => { opt-chosen(id, idx); }
+            text-done(id, t) => { opt-text(id, t); }
+            action(id) => { opt-action(id); }
+        }
+    }
+
+    if sheet == "logs": Sheet {
+        title: "Logs";
+        panel-width: 760px;
+        close => { sheet = ""; }
+        HorizontalLayout {
+            spacing: 6px;
+            IconBtn { icon: @image-url("icons/play.svg"); label: "Game"; active: log-tab == 0; clicked => { logs-tab(0); } }
+            IconBtn { icon: @image-url("icons/build.svg"); label: "Jobs"; active: log-tab == 1; clicked => { logs-tab(1); } }
+            IconBtn { icon: @image-url("icons/history.svg"); label: "Sessions"; active: log-tab == 2; clicked => { logs-tab(2); } }
+            Rectangle { horizontal-stretch: 1; }
+            Btn { ghost: true; text: "Open log folder"; clicked => { open-folder("logs"); } }
+        }
+        if log-tab == 0: Rectangle {
+            background: Theme.base; border-radius: 8px; min-height: 400px;
+            Text { x: 10px; y: 8px; width: parent.width - 20px; text: game-log; color: Theme.text; font-size: 11px; font-family: "monospace"; wrap: word-wrap; }
+        }
+        if log-tab == 1: Rectangle {
+            background: Theme.base; border-radius: 8px; min-height: 400px;
+            Text { x: 10px; y: 8px; width: parent.width - 20px; text: jobs-log; color: Theme.text; font-size: 11px; font-family: "monospace"; wrap: word-wrap; }
+        }
+        if log-tab == 2: VerticalLayout {
+            for it in sessions: ItemView { item: it; act(k) => { item-act("session", k); } }
+        }
+    }
+}

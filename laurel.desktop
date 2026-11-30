@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Laurel
+GenericName=Build launcher
+Comment=Build, run and switch between game builds
+Exec=@EXEC@
+Icon=laurel
+Terminal=false
+Categories=Game;
+Keywords=builds;launcher;wine;radv;
+StartupWMClass=laurel

@@ -1,0 +1,34 @@
+--- a/crates/victory-gpu/src/pipeline.rs
++++ b/crates/victory-gpu/src/pipeline.rs
+@@ -708,6 +708,22 @@
+     }))
+ }
+ 
++/// `VICTORY_PIPELINE_BOOK=1`: every pipeline the title creates is written down
++/// (`known`), for `victory warm --used` to make ahead of later runs. Off by
++/// default: noting runs on the title's thread inside its pipeline creation,
++/// under one lock for all of them, and hashes each new pipeline's shaders
++/// there (84,000 pipelines while it loads). Seeds `victory warm` adds itself
++/// are written down either way.
++#[cfg(windows)]
++fn book_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var_os("VICTORY_PIPELINE_BOOK").is_some_and(|v| v == "1");
++        tracing::info!(on, "pipeline book (VICTORY_PIPELINE_BOOK)");
++        on
++    })
++}
++
+ fn hand_out(
+     shaders: Vec<Arc<Shader>>,
+     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
+@@ -718,7 +734,7 @@
+     #[cfg(windows)]
+     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+     #[cfg(windows)]
+-    {
++    if book_on() {
+         known::note(host.key(), &shaders, host.graphics.as_deref());
+         if let Some(g) = host.graphics.as_deref()
+             && let Some(state) = variants::alternate(

@@ -1,0 +1,543 @@
+//! Running builds on the xmem runtime: commands for each job, readiness, launching and stopping
+//! the game, frame lines and sessions.
+//!
+//! Every build runs through the runtime's run.sh (its patched RADV, vkd3d-proton, Wine and patched
+//! wineserver). run.sh takes another victory.exe through EXE=, and VAR=value arguments after the mode
+//! override its own settings, so each build gets its own saves folder (and caches, when it is not xmem).
+use crate::model::{self, Build, Laurel, XMEM_URL};
+use crate::util::{self, read, win};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+
+pub struct Cmd {
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: PathBuf,
+}
+
+// ------------------------------------------------------------------------------ build state
+pub fn meta(l: &Laurel, b: &Build) -> Value {
+    serde_json::from_str(&read(l.state_dir(b).join("meta.json"))).unwrap_or(json!({}))
+}
+
+pub fn set_meta(l: &Laurel, b: &Build, kv: &[(&str, Value)]) {
+    let mut m = meta(l, b);
+    for (k, v) in kv {
+        m[*k] = v.clone();
+    }
+    let _ = std::fs::create_dir_all(l.state_dir(b));
+    let _ = std::fs::write(l.state_dir(b).join("meta.json"), serde_json::to_string_pretty(&m).unwrap_or_default());
+}
+
+static HASHES: Mutex<Option<HashMap<(PathBuf, u64, u64), String>>> = Mutex::new(None);
+
+pub fn exe_hash(p: &Path) -> Option<String> {
+    let m = std::fs::metadata(p).ok()?;
+    let key = (p.to_path_buf(), m.len(), util::mtime(p) as u64);
+    let mut g = HASHES.lock().unwrap();
+    let cache = g.get_or_insert_with(HashMap::new);
+    if let Some(h) = cache.get(&key) {
+        return Some(h.clone());
+    }
+    let mut hasher = Sha256::new();
+    let mut f = std::fs::File::open(p).ok()?;
+    std::io::copy(&mut f, &mut hasher).ok()?;
+    let h: String = hasher.finalize().iter().map(|x| format!("{x:02x}")).collect();
+    cache.insert(key, h.clone());
+    Some(h)
+}
+
+pub fn shaders_ready(l: &Laurel, b: &Build) -> bool {
+    let Some(h) = exe_hash(&l.exe(b)) else { return false };
+    meta(l, b)["shaders_for"].as_str() == Some(h.as_str())
+}
+
+pub fn native_dir(l: &Laurel, b: &Build) -> Option<PathBuf> {
+    let p = l.cache(b).join("pipelines");
+    std::fs::read_dir(&p)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|d| d.is_dir() && d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("native-")))
+        .max_by(|a, b| util::mtime(a).partial_cmp(&util::mtime(b)).unwrap())
+}
+
+/// (pipelines known, made ahead, book bytes)
+pub fn pipelines(l: &Laurel, b: &Build) -> (u64, u64, u64) {
+    let m = meta(l, b);
+    let book = std::fs::metadata(l.cache(b).join("pipelines/known-pipelines.bin")).map(|m| m.len()).unwrap_or(0);
+    let nd = native_dir(l, b).map(|d| d.file_name().unwrap().to_string_lossy().to_string());
+    let made = if m["native_dir"].as_str().map(String::from) == nd || m["native_dir"].is_null() { m["pipelines_on_disk"].as_u64().unwrap_or(0) } else { 0 };
+    (m["pipelines_known"].as_u64().unwrap_or(0), made, book)
+}
+
+pub fn count_native(l: &Laurel, b: &Build) {
+    let Some(d) = native_dir(l, b) else { return };
+    let mut n = 0u64;
+    for sub in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+        n += std::fs::read_dir(sub.path()).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".pso")).count() as u64;
+    }
+    set_meta(l, b, &[("pipelines_on_disk", json!(n)), ("native_dir", json!(d.file_name().unwrap().to_string_lossy()))]);
+}
+
+pub fn note_warm_line(l: &Laurel, b: &Build, line: &str) -> bool {
+    let re = regex::Regex::new(r"(\d+) of (\d+) native pipelines on disk").unwrap();
+    if let Some(c) = re.captures(line) {
+        let nd = native_dir(l, b).map(|d| d.file_name().unwrap().to_string_lossy().to_string());
+        set_meta(l, b, &[("pipelines_on_disk", json!(c[1].parse::<u64>().unwrap_or(0))), ("pipelines_known", json!(c[2].parse::<u64>().unwrap_or(0))), ("native_dir", json!(nd))]);
+        return true;
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------- runtime
+/// Installed Protons (Steam's compatibility tools and its own), newest names last.
+pub fn protons() -> Vec<PathBuf> {
+    let h = util::home();
+    let mut out = vec![];
+    for base in [h.join(".local/share/Steam/compatibilitytools.d"), PathBuf::from("/usr/share/steam/compatibilitytools.d"), h.join(".local/share/Steam/steamapps/common")] {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(&base).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.join("files/bin/wine").exists()).collect();
+        v.sort();
+        out.extend(v);
+    }
+    out
+}
+
+/// After the runtime was downloaded: a run.conf, with the system's Wine when there is one.
+pub fn first_conf(l: &Laurel) {
+    let path = l.xmem().join("run.conf");
+    if path.exists() {
+        return;
+    }
+    let mut text = String::new();
+    if !l.cfg.game_dir.is_empty() {
+        text.push_str(&format!("GAME={}\n", l.cfg.game_dir));
+    }
+    if !system_wine().is_empty() {
+        text.push_str("USE_SYSTEM_WINE=1\n");
+    }
+    let _ = std::fs::write(path, text);
+}
+
+pub fn run_conf(l: &Laurel) -> String {
+    read(l.xmem().join("run.conf"))
+}
+
+pub fn set_conf(l: &Laurel, key: &str, value: Option<&str>) {
+    let path = l.xmem().join("run.conf");
+    let text = read(&path);
+    let re = regex::Regex::new(&format!(r"(?m)^{key}=.*\n?")).unwrap();
+    let mut text = re.replace_all(&text, "").to_string();
+    if let Some(v) = value {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!("{key}={v}\n"));
+    }
+    let _ = std::fs::write(path, text);
+}
+
+pub fn runtime_built(l: &Laurel) -> bool {
+    l.xmem().join("deps/mesa-inst/share/vulkan/icd.d/radeon_icd.x86_64.json").exists() && l.xmem().join("local/prefix/system.reg").exists()
+}
+
+pub fn system_wine() -> String {
+    Command::new("wine").arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+}
+
+pub fn fsr4_ready(l: &Laurel) -> bool {
+    l.xmem().join("deps/fsr4/amd_fidelityfx_upscaler_dx12.dll").exists()
+}
+
+pub fn is_git(l: &Laurel) -> bool {
+    l.xmem().join(".git").exists()
+}
+
+/// Commits on GitHub's main that the runtime does not have: (count, newest subjects). Fetches.
+pub fn check_update(xmem: &Path) -> Option<(usize, Vec<String>)> {
+    if !xmem.join(".git").exists() {
+        return None;
+    }
+    let ok = Command::new("git").args(["-C"]).arg(xmem).args(["fetch", "-q", "origin", "main"]).status().ok()?.success();
+    if !ok {
+        return None;
+    }
+    let out = Command::new("git").arg("-C").arg(xmem).args(["log", "--format=%s", "HEAD..FETCH_HEAD"]).output().ok()?;
+    let subjects: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect();
+    Some((subjects.len(), subjects.into_iter().take(3).collect()))
+}
+
+// ----------------------------------------------------------------------------- frame gen
+pub fn lossless_dll() -> Option<PathBuf> {
+    let h = util::home();
+    [h.join(".local/share/Steam/steamapps/common/Lossless Scaling/Lossless.dll"), h.join(".steam/steam/steamapps/common/Lossless Scaling/Lossless.dll")]
+        .into_iter()
+        .find(|p| p.exists())
+}
+
+fn lsfg_key() -> Option<String> {
+    let dll = lossless_dll()?;
+    let layer = PathBuf::from("/usr/lib/liblsfg-vk-layer.so");
+    // the same form as the earlier (Python) Laurel's, so its check still counts
+    Some(format!("{}:{}:{}:{}", std::fs::metadata(&dll).ok()?.len(), util::mtime(&dll) as u64, std::fs::metadata(&layer).ok()?.len(), util::mtime(&layer) as u64))
+}
+
+/// (usable, why not)
+pub fn lsfg_status(l: &Laurel) -> (bool, String) {
+    if !Path::new("/usr/lib/liblsfg-vk-layer.so").exists() {
+        return (false, "lsfg-vk is not installed".into());
+    }
+    if lossless_dll().is_none() {
+        return (false, "needs Lossless Scaling (Steam)".into());
+    }
+    let st: Value = serde_json::from_str(&read(l.home.join("lsfg-check.json"))).unwrap_or(json!({}));
+    if st["key"].as_str().map(String::from) != lsfg_key() {
+        return (false, "not checked with this lsfg-vk and Lossless.dll".into());
+    }
+    (st["ok"].as_bool().unwrap_or(false), st["message"].as_str().unwrap_or("").into())
+}
+
+pub fn lsfg_record(l: &Laurel, ok: bool, message: &str) {
+    let _ = std::fs::write(l.home.join("lsfg-check.json"), json!({"key": lsfg_key(), "ok": ok, "message": message}).to_string());
+}
+
+// ---------------------------------------------------------------------------------- commands
+pub fn vars(b: &Build) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = b.values.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.clone(), v.clone())).collect();
+    for kv in b.extra.split_whitespace() {
+        if let Some((k, val)) = kv.split_once('=') {
+            v.push((k.into(), val.into()));
+        }
+    }
+    v
+}
+
+fn pairs(l: &Laurel, b: &Build) -> Vec<String> {
+    let mut p: Vec<String> = vars(b).into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+    p.push(format!("VICTORY_DATA_DIR={}", win(l.saves(b))));
+    p
+}
+
+fn fg_pairs(l: &Laurel, b: &Build) -> Vec<String> {
+    if b.fg <= 1 || !lsfg_status(l).0 {
+        return vec![];
+    }
+    vec!["DISABLE_LSFGVK=0".into(), "LSFGVK_ENV=1".into(), format!("LSFGVK_MULTIPLIER={}", b.fg), format!("LSFGVK_DLL_PATH={}", lossless_dll().unwrap().display())]
+}
+
+pub fn command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
+    let x = l.xmem();
+    let s = |v: &str| v.to_string();
+    let base_env = vec![(s("EXE"), l.exe(b).display().to_string()), (s("CONSOLE"), b.console.clone()), (s("MUTE"), if b.mute { s("1") } else { s("0") })];
+    let script = |body: &str, args: Vec<String>| {
+        let mut argv = vec![s("bash"), s("-c"), body.to_string(), s("laurel")];
+        argv.extend(args);
+        argv
+    };
+    match mode {
+        "setup" => Some(Cmd { argv: vec![x.join("setup.sh").display().to_string()], env: vec![(s("XWIN_ACCEPT_LICENSE"), s("true"))], cwd: x }),
+        "update" => Some(Cmd {
+            argv: script(
+                r#"set -e
+cd "$1"
+if [ ! -d .git ]; then echo "connecting $1 to $2"; git init -q; git remote add origin "$2"; fi
+git remote set-url origin "$2"
+echo "fetching xmem"
+git fetch -q origin main
+git reset -q --hard FETCH_HEAD
+for p in "$3"/*.patch; do [ -f "$p" ] || continue; echo "applying $(basename "$p")"; git apply "$p"; done
+echo "xmem at $(git log -1 --format='%h %s')"
+XWIN_ACCEPT_LICENSE=true ./setup.sh"#,
+                vec![x.display().to_string(), s(XMEM_URL), l.home.join("patches/xmem").display().to_string()],
+            ),
+            env: vec![],
+            cwd: x,
+        }),
+        "build" if b.kind == "xmem" => Some(Cmd { argv: vec![x.join("build.sh").display().to_string()], env: vec![], cwd: x }),
+        "build" => {
+            let src = l.source(b);
+            let mut argv: Vec<String> = ["cargo", "xwin", "build", "--locked", "-p", "victory", "--target", "x86_64-pc-windows-msvc"].map(String::from).to_vec();
+            if model::has_diag(&src) {
+                argv.extend(["--profile", "diag", "--features", "diagnostics"].map(String::from));
+            } else {
+                argv.push(s("--release"));
+            }
+            let xwin_cache = std::env::var_os("XWIN_CACHE_DIR").map(PathBuf::from).unwrap_or_else(|| l.home.join(".xwin-cache"));
+            Some(Cmd {
+                argv,
+                env: vec![
+                    (s("XWIN_CACHE_DIR"), xwin_cache.display().to_string()),
+                    (s("XWIN_ACCEPT_LICENSE"), s("1")),
+                    (s("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"), s("-C target-cpu=x86-64-v3")),
+                ],
+                cwd: src,
+            })
+        }
+        "fsr4" => {
+            // amdxc64.dll comes from a Proton; with PROTON set xmem's env.sh aims at another prefix,
+            // so the files are fetched first and then put into the runtime's prefix without it.
+            let mut protons = protons();
+            protons.sort_by_key(|p| !p.to_string_lossy().contains("GE-Proton"));
+            let proton = protons
+                .into_iter()
+                .find(|p| p.join("files/lib/wine/x86_64-windows/amdxc64.dll").exists())
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            Some(Cmd { argv: script(r#"PROTON="$1" ./setup.sh fsr4 && env -u PROTON ./setup.sh prefix"#, vec![proton]), env: vec![], cwd: x })
+        }
+        "lsfg" => Some(Cmd {
+            argv: vec![s("lsfg-vk-cli"), s("benchmark"), s("-d"), lossless_dll()?.display().to_string(), s("-w"), s("1280"), s("-h"), s("720"), s("-m"), s("2")],
+            env: vec![],
+            cwd: util::home(),
+        }),
+        "shaders" | "warm" => {
+            let mut argv = vec![x.join("run.sh").display().to_string(), s(mode)];
+            argv.extend(pairs(l, b));
+            Some(Cmd { argv, env: base_env, cwd: x })
+        }
+        "play" => {
+            let mut argv = vec![x.join("run.sh").display().to_string(), s("play")];
+            argv.extend(pairs(l, b));
+            argv.extend(fg_pairs(l, b));
+            if b.display == "borderless" {
+                argv.push(s("VICTORY_FULLSCREEN=1"));
+            }
+            Some(Cmd { argv, env: base_env, cwd: x })
+        }
+        _ => None,
+    }
+}
+
+fn mangohud_conf(l: &Laurel, b: &Build) -> PathBuf {
+    let dir = l.state_dir(b);
+    let _ = std::fs::create_dir_all(&dir);
+    let conf = dir.join("mangohud.conf");
+    let hud = l.home.join("hud-stats.sh");
+    let rows: String = [("Game", "frame"), ("Work/frame", "load"), ("Draws", "draws")]
+        .iter()
+        .map(|(label, what)| format!("custom_text={label}\nexec={} {what} {}\n", hud.display(), l.logs(b).display()))
+        .collect();
+    let rows = if hud.exists() { rows } else { String::new() };
+    let _ = std::fs::write(&conf, format!("legacy_layout=false\nposition=top-left\nfont_size=22\nbackground_alpha=0.5\nround_corners=8\ntoggle_hud=Shift_R+F12\nfps_sampling_period=1000\nfps\nframetime\nframe_timing\ngpu_stats\ncpu_stats\nram\nvram\n{rows}"));
+    conf
+}
+
+/// Starts the game detached (it outlives Laurel); output to a new log. (child, log)
+pub fn launch(l: &Laurel, b: &Build) -> std::io::Result<(Child, PathBuf)> {
+    let cmd = command(l, b, "play").ok_or_else(|| std::io::Error::other("cannot play"))?;
+    let logs = l.logs(b);
+    std::fs::create_dir_all(&logs)?;
+    std::fs::create_dir_all(l.saves(b))?;
+    let log = logs.join(format!("run-{}.log", util::stamp()));
+    std::fs::write(logs.join("latest.txt"), format!("{}\n", log.display()))?;
+    let mut argv = cmd.argv.clone();
+    let mut env = cmd.env.clone();
+    env.push(("MANGOHUD_CONFIGFILE".into(), mangohud_conf(l, b).display().to_string()));
+    let (w, h) = b.gs_size.split_once('x').unwrap_or(("2560", "1440"));
+    if b.display == "gamescope" {
+        let mut gs: Vec<String> = ["gamescope", "-W", w, "-H", h, "-w", w, "-h", h, "-r", &b.gs_refresh.max(30).to_string(), "-f", "--force-grab-cursor"].map(String::from).to_vec();
+        if b.hud {
+            gs.push("--mangoapp".into());
+        }
+        gs.push("--".into());
+        gs.extend(argv);
+        argv = gs;
+    } else if b.hud {
+        env.push(("MANGOHUD".into(), "1".into()));
+    }
+    let _ = std::fs::write(logs.join("last-command.txt"), format!("{}\n", argv.join(" ")));
+    let out = std::fs::OpenOptions::new().create(true).append(true).open(&log)?;
+    let err = out.try_clone()?;
+    use std::os::unix::process::CommandExt;
+    let child = Command::new("bash")
+        .args(["-c", r#"start=$(date +%s); "$@"; s=$?; echo "[laurel] exit $s after $(( $(date +%s) - start )) s"; exit $s"#, "laurel"])
+        .args(&argv)
+        .envs(env)
+        .current_dir(&cmd.cwd)
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .process_group(0)
+        .spawn()?;
+    set_meta(l, b, &[("last_played", json!(util::now()))]);
+    Ok((child, log))
+}
+
+pub fn stop(l: &Laurel) {
+    let _ = Command::new("bash")
+        .args(["-c", r#"source "$1/env.sh" >/dev/null 2>&1; "$WINESERVER_BIN" -k"#, "laurel"])
+        .arg(l.xmem())
+        .status();
+}
+
+pub fn game_running() -> bool {
+    Command::new("pgrep").args(["-f", r"victory\.exe run|whiplash-nvidia\.exe run"]).stdout(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+pub fn latest_log(l: &Laurel, b: &Build) -> Option<PathBuf> {
+    let p = read(l.logs(b).join("latest.txt"));
+    (!p.trim().is_empty()).then(|| PathBuf::from(p.trim()))
+}
+
+// --------------------------------------------------------------------------- frames, sessions
+#[derive(Clone, Copy, Default)]
+pub struct Frame {
+    pub fps: f64,
+    pub ms: f64,
+    pub cpu: f64,
+    pub gpu: f64,
+    pub draws: f64,
+    pub dropped: f64,
+}
+
+pub fn strip_ansi(s: &str) -> String {
+    let re = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
+    re.replace_all(s, "").into_owned()
+}
+
+pub fn parse_frame(line: &str) -> Option<Frame> {
+    if line.contains(" frame fps=") {
+        let re = regex::Regex::new(r"(\w+)=([0-9.]+)").unwrap();
+        let kv: HashMap<String, f64> = re.captures_iter(line).filter_map(|c| Some((c[1].to_string(), c[2].parse().ok()?))).collect();
+        let g = |k: &str| kv.get(k).copied().unwrap_or(0.0);
+        return Some(Frame { fps: g("fps"), ms: g("frame_ms"), cpu: g("preparing_ms"), gpu: g("gpu_wait_ms"), draws: g("draws"), dropped: g("dropped") });
+    }
+    if line.contains(" fps, ") && line.contains("ms/frame") {
+        let g = |re: &str| regex::Regex::new(re).unwrap().captures(line).and_then(|c| c[1].parse().ok()).unwrap_or(0.0);
+        return Some(Frame { fps: g(r"([0-9.]+) fps,"), ms: g(r"([0-9.]+) ms/frame"), cpu: g(r"\(([0-9.]+) preparing"), gpu: g(r"([0-9.]+) on the GPU"), draws: g(r"([0-9]+) draws/frame"), dropped: g(r"dropped ([0-9]+)") });
+    }
+    None
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+pub struct Session {
+    pub log: String,
+    pub when: f64,
+    pub seconds: u64,
+    pub end: String,
+    pub median_ms: f64,
+    pub best_ms: f64,
+}
+
+fn summarize(log: &Path) -> Session {
+    use std::io::BufRead;
+    let mut ms = vec![];
+    let mut end = "closed".to_string();
+    if let Ok(f) = std::fs::File::open(log) {
+        for line in std::io::BufReader::new(f).split(b'\n').map_while(Result::ok) {
+            let line = String::from_utf8_lossy(&line);
+            if line.contains("fps") {
+                if let Some(fr) = parse_frame(&strip_ansi(&line)) {
+                    if fr.draws >= 1000.0 {
+                        ms.push(fr.ms);
+                    }
+                }
+            } else if end == "closed" {
+                if line.contains("GPUVM fault") {
+                    end = "GPU fault".into();
+                } else if line.contains("unhandled exception") {
+                    end = "crash".into();
+                } else if line.contains("DEVICE_LOST") {
+                    end = "device lost".into();
+                }
+            }
+        }
+    }
+    ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let secs = regex::Regex::new(r"\[laurel\] exit \d+ after (\d+) s").unwrap().captures(&util::tail(log, 8000)).and_then(|c| c[1].parse().ok()).unwrap_or(0);
+    Session { log: log.display().to_string(), when: util::mtime(log), seconds: secs, end, median_ms: ms.get(ms.len() / 2).copied().unwrap_or(0.0), best_ms: ms.first().copied().unwrap_or(0.0) }
+}
+
+pub fn sessions(l: &Laurel, b: &Build, limit: usize) -> Vec<Session> {
+    let dir = l.logs(b);
+    let file = dir.join("sessions.json");
+    let mut cache: HashMap<String, Session> = serde_json::from_str(&read(&file)).unwrap_or_default();
+    let mut logs: Vec<PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("run-") && n.to_string_lossy().ends_with(".log"))).collect();
+    logs.sort();
+    logs.reverse();
+    let mut out = vec![];
+    let mut dirty = false;
+    for log in logs.into_iter().take(limit) {
+        let key = log.file_name().unwrap().to_string_lossy().to_string();
+        if let Some(s) = cache.get(&key) {
+            out.push(s.clone());
+            continue;
+        }
+        if !util::tail(&log, 8000).contains("[laurel] exit") {
+            continue;
+        }
+        let s = summarize(&log);
+        cache.insert(key, s.clone());
+        out.push(s);
+        dirty = true;
+    }
+    if dirty {
+        let _ = std::fs::write(file, serde_json::to_string(&cache).unwrap_or_default());
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------- checks
+pub struct CheckRow {
+    pub key: String,
+    pub ok: bool,
+    pub title: String,
+    pub detail: String,
+    pub action: String,
+}
+
+pub fn checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
+    let row = |key: &str, ok: bool, title: &str, detail: String, action: &str| CheckRow { key: key.into(), ok, title: title.into(), detail, action: action.into() };
+    let mut out = vec![];
+    let x = l.xmem();
+    if !x.join("run.sh").exists() {
+        out.push(row("runtime", false, "Runtime", format!("no xmem at {}", x.display()), "Get xmem"));
+        return out;
+    }
+    let built = runtime_built(l);
+    out.push(row("runtime", built, "Runtime", if built { "xmem: patched RADV, vkd3d-proton, prefix".into() } else { "xmem is not set up yet".into() }, if built { "" } else { "Set up" }));
+    let conf = run_conf(l);
+    if conf.lines().any(|line| line.trim() == "USE_SYSTEM_WINE=1") {
+        let ver = system_wine();
+        let server = read(x.join("deps/wineserver/version")).trim().to_string();
+        let ok = !ver.is_empty() && server == ver;
+        out.push(row("wine", ok, "Wine", if ok { format!("{ver} with xmem's wineserver") } else { format!("{ver}: xmem's wineserver is for {}", if server.is_empty() { "nothing yet" } else { &server }) }, if ok { "" } else { "Set up" }));
+    } else {
+        let proton = regex::Regex::new(r"(?m)^PROTON=.*/([^/\s]+)\s*$").unwrap().captures(&conf).map(|c| c[1].to_string()).unwrap_or_else(|| "auto".into());
+        out.push(row("wine", true, "Wine", format!("Proton: {proton}"), ""));
+    }
+    let game = l.game();
+    let (_, gexe, _) = model::game_info(&game);
+    let gok = !l.cfg.game_dir.is_empty() && game.join(&gexe).exists();
+    out.push(row("game", gok, "Game", if gok { game.display().to_string() } else { "choose your dump".into() }, if gok { "" } else { "Choose" }));
+    let exe = l.exe(b);
+    let have = exe.exists();
+    let nvidia = b.kind == "repo" && model::is_nvidia(&l.source(b));
+    let detail = if have {
+        format!("built {}", chrono::DateTime::from_timestamp(util::mtime(&exe) as i64, 0).map(|d| d.with_timezone(&chrono::Local).format("%d %b %H:%M").to_string()).unwrap_or_default())
+    } else if nvidia {
+        "an NVIDIA build: not built automatically".into()
+    } else {
+        "not built yet".into()
+    };
+    out.push(row("build", have, "Build", detail, if have { "Rebuild" } else { "Build" }));
+    let sh = have && shaders_ready(l, b);
+    let shared = std::fs::read_dir(l.cache(b).join("shaders")).map(|mut r| r.next().is_some()).unwrap_or(false);
+    let (ok, detail) = if sh {
+        (true, "all translated for this build".to_string())
+    } else if shared {
+        (true, "shared cache: what this build's translator has not met is translated as you play".to_string())
+    } else {
+        (false, "nothing translated yet: the first run stutters".to_string())
+    };
+    out.push(row("shaders", ok, "Shaders", detail, if sh { "Redo" } else { "Prepare" }));
+    let (known, made, book) = pipelines(l, b);
+    let detail = if known > 0 { format!("{} of {} made ahead", made.min(known), known) } else if made > 0 { format!("{made} made ahead") } else { "none made ahead".into() };
+    let detail = if book > 0 { format!("{detail} · book {}", util::human(book)) } else { format!("{detail} · nothing recorded") };
+    out.push(row("warm", made > 0 || book == 0, "Pipelines", detail, if book > 0 { "Warm" } else { "" }));
+    out
+}

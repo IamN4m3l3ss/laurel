@@ -1,0 +1,1521 @@
+//! Laurel: builds, runs and keeps track of game builds on Linux, all on the xmem runtime.
+mod backend;
+mod cleanup;
+mod firstrun;
+mod model;
+mod options;
+mod presets;
+mod saves;
+mod tasks;
+mod theme;
+mod util;
+
+slint::include_modules!();
+
+use backend::Frame;
+use model::{Build, Laurel};
+use options::{DEFS, GROUPS, Kind, MAIN, Target};
+use slint::{Image, Model, ModelRc, SharedString, VecModel};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+type Catalog = BTreeMap<String, (String, String)>;
+
+enum Async {
+    GameDir(PathBuf),
+    LinkRepo(PathBuf),
+    SavesFolder(PathBuf),
+    SavesFile(PathBuf),
+    ExportTo(PathBuf),
+    Leftovers(Vec<cleanup::Leftover>),
+    Removed(String, Result<(), String>),
+}
+
+struct State {
+    l: Laurel,
+    job: Option<tasks::Job>,
+    job_started: Option<Instant>,
+    queue: VecDeque<(String, String)>,
+    play_after: Option<String>,
+    game: Option<std::process::Child>,
+    game_state: &'static str,
+    log_path: Option<PathBuf>,
+    log_pos: u64,
+    game_lines: VecDeque<String>,
+    job_lines: VecDeque<String>,
+    job_last: Vec<String>,
+    frame: Option<Frame>,
+    warm_t0: Option<(u64, u64)>,
+    startup: bool,
+    progress: Option<(f32, String, bool)>,
+    hide_at: Option<Instant>,
+    theme_stamp: String,
+    catalogs: HashMap<String, Catalog>,
+    preset_list: Vec<presets::Preset>,
+    preset_offset: usize,
+    updates: Arc<Mutex<HashMap<String, (usize, Vec<String>)>>>,
+    asyncs: Arc<Mutex<VecDeque<Async>>>,
+    sources: Vec<saves::SaveSet>,
+    log_tab: i32,
+    sel: usize,
+    last_slow: Instant,
+    last_update_check: Option<Instant>,
+    leftovers: Vec<cleanup::Leftover>,
+    leftovers_note: String,
+}
+
+type S = Rc<RefCell<State>>;
+
+fn ss(s: impl AsRef<str>) -> SharedString {
+    SharedString::from(s.as_ref())
+}
+
+fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(v))
+}
+
+fn icon(name: &str) -> Image {
+    let data: &[u8] = match name {
+        "save" => include_bytes!("../ui/icons/save.svg"),
+        "import" => include_bytes!("../ui/icons/import.svg"),
+        "history" => include_bytes!("../ui/icons/history.svg"),
+        "sliders" => include_bytes!("../ui/icons/sliders.svg"),
+        "layers" => include_bytes!("../ui/icons/layers.svg"),
+        "folder" => include_bytes!("../ui/icons/folder.svg"),
+        "build" => include_bytes!("../ui/icons/build.svg"),
+        "refresh" => include_bytes!("../ui/icons/refresh.svg"),
+        "play" => include_bytes!("../ui/icons/play.svg"),
+        _ => include_bytes!("../ui/icons/dot.svg"),
+    };
+    Image::load_from_svg_data(data).unwrap_or_default()
+}
+
+// ------------------------------------------------------------------------------- state helpers
+impl State {
+    fn build(&self) -> Option<Build> {
+        self.l.current().cloned()
+    }
+
+    fn catalog(&mut self, b: &Build) -> Catalog {
+        if let Some(c) = self.catalogs.get(&b.id) {
+            return c.clone();
+        }
+        let src = self.l.source(b);
+        let c = if src.join("crates").is_dir() { model::scan_catalog(&src, &self.l.state_dir(b).join("catalog.json")) } else { Catalog::new() };
+        self.catalogs.insert(b.id.clone(), c.clone());
+        c
+    }
+
+    fn edit(&mut self, f: impl FnOnce(&mut Build)) {
+        if let Some(b) = self.l.current_mut() {
+            f(b);
+        }
+        self.l.save();
+    }
+
+    fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    fn playing(&self) -> bool {
+        self.game_state != "idle"
+    }
+
+    fn flash(&mut self, text: &str, ok: bool) {
+        self.progress = Some((if ok { 1.0 } else { 0.0 }, text.to_string(), false));
+        self.hide_at = Some(Instant::now() + Duration::from_secs(if ok { 5 } else { 30 }));
+    }
+
+    fn enqueue(&mut self, mode: &str, build: &str) {
+        self.queue.push_back((mode.into(), build.into()));
+    }
+}
+
+// ----------------------------------------------------------------------------------- options
+fn opt_row(st: &mut State, d: &options::Def, b: &Build, cat: &Catalog) -> Option<Opt> {
+    let l = &st.l;
+    let mut o = Opt {
+        id: ss(d.id),
+        label: ss(d.label),
+        note: ss(d.note),
+        kind: 0,
+        choices: model(vec![]),
+        index: 0,
+        on: false,
+        text: ss(""),
+        enabled: true,
+        action: ss(""),
+        chip: ss(""),
+    };
+    if d.id == "VICTORY_PIPELINE_BOOK" && !cat.is_empty() && !cat.contains_key(d.id) {
+        if l.source(b).join("crates/victory-gpu/src/pipeline/known.rs").exists() {
+            o.kind = 4;
+            o.chip = ss("always on");
+            o.on = true;
+            return Some(o);
+        }
+        return None;
+    }
+    if !options::readable(d, cat) {
+        return None;
+    }
+    if d.id == "VICTORY_FSR_4K" && !backend::fsr4_ready(l) {
+        o.kind = 3;
+        o.action = ss("Set up FSR 4");
+        o.note = ss("downloads AMD's FSR 4 files");
+        return Some(o);
+    }
+    if d.id == "fg" {
+        let (ok, why) = backend::lsfg_status(l);
+        if !ok {
+            o.kind = 3;
+            o.action = ss("Check lsfg-vk");
+            let short = why.split(':').last().unwrap_or(&why).trim().to_string();
+            o.note = ss(if short.len() > 60 { format!("{}…", &short[..60]) } else { short });
+            return Some(o);
+        }
+    }
+    match d.kind {
+        Kind::Toggle(..) => {
+            o.kind = 0;
+            o.on = options::is_on(b, d);
+        }
+        Kind::Choice(list) => {
+            o.kind = 1;
+            let cur = options::current(b, d.target);
+            let mut labels: Vec<SharedString> = list.iter().map(|(t, _)| ss(t)).collect();
+            let idx = list.iter().position(|(_, v)| v.map(String::from) == cur);
+            o.index = match idx {
+                Some(i) => i as i32,
+                None if cur.is_none() => 0,
+                None => {
+                    labels.push(ss(format!("{}", cur.unwrap_or_default())));
+                    labels.len() as i32 - 1
+                }
+            };
+            o.choices = model(labels);
+        }
+    }
+    if d.id == "VICTORY_FSR_4K" {
+        o.enabled = b.console != "series-s";
+        if !o.enabled {
+            o.note = ss("Series X only");
+        }
+    }
+    if d.id == "VICTORY_PIPELINE_BOOK" {
+        o.note = ss("slower loading; warm afterwards");
+    }
+    if d.id == "VICTORY_START_WARM" {
+        o.note = ss(if o.on { "before the window opens (no stutter)" } else { "off: quick start, stutters at first" });
+    }
+    if d.id == "hud" {
+        o.note = ss("Shift_R+F12 in game");
+    }
+    Some(o)
+}
+
+fn launch_rows(st: &mut State, b: &Build) -> Vec<Opt> {
+    let cat = st.catalog(b);
+    DEFS.iter().filter(|d| d.place == MAIN).filter_map(|d| opt_row(st, d, b, &cat)).collect()
+}
+
+fn matches(search: &str, parts: &[&str]) -> bool {
+    let s = search.trim().to_lowercase();
+    s.is_empty() || parts.iter().any(|p| p.to_lowercase().contains(&s))
+}
+
+fn settings_groups(st: &mut State, b: &Build, search: &str) -> Vec<Group> {
+    let cat = st.catalog(b);
+    let mut out = vec![];
+    if !search.trim().is_empty() {
+        let main: Vec<Opt> = DEFS
+            .iter()
+            .filter(|d| d.place == MAIN && matches(search, &[d.label, d.id]))
+            .map(|d| Opt { id: ss(d.id), label: ss(d.label), note: ss(""), kind: 4, choices: model(vec![]), index: 0, on: false, text: ss(""), enabled: true, action: ss(""), chip: ss("on the main screen") })
+            .collect();
+        if !main.is_empty() {
+            out.push(Group { title: ss("ON THE MAIN SCREEN"), note: ss(""), opts: model(main) });
+        }
+    }
+    for g in GROUPS {
+        let rows: Vec<Opt> = DEFS
+            .iter()
+            .filter(|d| d.place == *g && matches(search, &[d.label, d.note, d.id]))
+            .filter_map(|d| opt_row(st, d, b, &cat))
+            .collect();
+        if !rows.is_empty() {
+            out.push(Group { title: ss(*g), note: ss(""), opts: model(rows) });
+        }
+    }
+    out
+}
+
+fn switch_rows(st: &mut State, b: &Build, search: &str) -> (Vec<SwitchRow>, String) {
+    let cat = st.catalog(b);
+    let shown: Vec<&str> = DEFS.iter().filter_map(|d| if let Target::Var(v) = d.target { Some(v) } else { None }).collect();
+    let rest: Vec<(&String, &(String, String))> = cat.iter().filter(|(k, _)| !shown.contains(&k.as_str())).collect();
+    let found: Vec<SwitchRow> = rest
+        .iter()
+        .filter(|(k, (doc, _))| !search.trim().is_empty() && matches(search, &[k.as_str(), doc.as_str()]))
+        .take(120)
+        .map(|(k, (doc, def))| {
+            let doc = if def.is_empty() { doc.clone() } else { format!("{doc} (default {def})") };
+            SwitchRow { name: ss(k.as_str()), value: ss(b.values.get(k.as_str()).cloned().unwrap_or_default()), doc: ss(if doc.len() > 220 { format!("{}…", &doc[..220]) } else { doc }) }
+        })
+        .collect();
+    let set: Vec<SwitchRow> = if search.trim().is_empty() {
+        rest.iter()
+            .filter(|(k, _)| b.values.contains_key(k.as_str()))
+            .map(|(k, (doc, _))| SwitchRow { name: ss(k.as_str()), value: ss(&b.values[k.as_str()]), doc: ss(if doc.len() > 160 { format!("{}…", &doc[..160]) } else { doc.clone() }) })
+            .collect()
+    } else {
+        found
+    };
+    let note = if cat.is_empty() {
+        "This build's switches are not known (no source).".to_string()
+    } else if search.trim().is_empty() {
+        format!("{} more switches this build reads. Search to find one; those you set are listed here.", rest.len())
+    } else {
+        format!("{} of {} match.", set.len(), rest.len())
+    };
+    (set, note)
+}
+
+fn global_rows(st: &State) -> Vec<Opt> {
+    let l = &st.l;
+    let o = |id: &str, label: &str, note: String, kind: i32, on: bool, text: String, action: &str| Opt {
+        id: ss(id),
+        label: ss(label),
+        note: ss(note),
+        kind,
+        choices: model(vec![]),
+        index: 0,
+        on,
+        text: ss(text),
+        enabled: true,
+        action: ss(action),
+        chip: ss(""),
+    };
+    let (git, url) = if backend::is_git(l) { ("updates from GitHub", model::XMEM_URL) } else { ("not connected to GitHub yet: Update connects it", "") };
+    let _ = url;
+    vec![
+        o("g:game", "Game folder", "your dump of the game".into(), 5, false, l.cfg.game_dir.clone(), ""),
+        o("g:pickgame", "Choose the game folder", String::new(), 3, false, String::new(), "Choose…"),
+        o("g:xmem", "xmem runtime", git.into(), 5, false, l.xmem().display().to_string(), ""),
+        {
+            let conf = backend::run_conf(l);
+            let system = conf.lines().any(|x| x.trim() == "USE_SYSTEM_WINE=1");
+            let current = regex::Regex::new(r"(?m)^PROTON=(.*)$").unwrap().captures(&conf).map(|c| c[1].trim().to_string());
+            let mut names = vec![ss("System Wine")];
+            let mut index = 0;
+            for (i, p) in backend::protons().iter().enumerate() {
+                names.push(ss(p.file_name().unwrap_or_default().to_string_lossy()));
+                if !system && current.as_deref() == Some(p.display().to_string().as_str()) {
+                    index = i as i32 + 1;
+                }
+            }
+            let mut w = o("g:wine", "Wine", "for every build; changing it needs Set up again (a new prefix)".into(), 1, false, String::new(), "");
+            w.choices = model(names);
+            w.index = index;
+            w
+        },
+        o("g:autoupdate", "Update xmem and repos on start", "fetches GitHub; updates and rebuilds when idle".into(), 0, l.cfg.auto_update, String::new(), ""),
+        o("g:autobuild", "Build new repos", "as soon as they appear in repos/".into(), 0, l.cfg.auto_build, String::new(), ""),
+        o("g:home", "Laurel folder", l.home.display().to_string(), 3, false, String::new(), "Open"),
+    ]
+}
+
+// ----------------------------------------------------------------------------------- refresh
+fn refresh(app: &App, st: &mut State) {
+    let Some(b) = st.build() else {
+        app.set_game_title(ss("No build"));
+        app.set_game_sub(ss("Add a repo under Builds"));
+        return;
+    };
+    let l = &st.l;
+    // top bar
+    app.set_profiles(model(l.cfg.builds.iter().map(|x| ss(&x.name)).collect()));
+    app.set_profile_index(l.cfg.builds.iter().position(|x| x.id == b.id).unwrap_or(0) as i32);
+    let mut list = presets::builtin();
+    list.extend(presets::from_play_ps1(&l.source(&b), &b.name));
+    list.extend(presets::own(&l.home.join("presets")));
+    let label = presets::label(&b, &list);
+    let mut names: Vec<SharedString> = vec![];
+    st.preset_offset = 0;
+    if !list.iter().any(|p| p.name == label) {
+        names.push(ss(&label));
+        st.preset_offset = 1;
+    }
+    names.extend(list.iter().map(|p| ss(&p.name)));
+    app.set_presets(model(names));
+    app.set_preset_index(if st.preset_offset == 1 { 0 } else { list.iter().position(|p| p.name == label).unwrap_or(0) as i32 });
+    app.set_preset_custom(list.iter().any(|p| p.name == b.preset && p.origin == presets::Origin::Own));
+    st.preset_list = list;
+    // banner
+    let game = l.game();
+    let (gname, _, _) = model::game_info(&game);
+    app.set_game_title(ss(if l.cfg.game_dir.is_empty() { "Choose your game under Builds".to_string() } else { gname }));
+    let wine = if !l.xmem().join("run.sh").exists() { "no runtime yet" } else if backend::run_conf(l).lines().any(|x| x.trim() == "USE_SYSTEM_WINE=1") { "System Wine" } else { "Proton" };
+    let console = if b.console == "series-s" { "Series S" } else { "Series X" };
+    let kind = if b.kind == "xmem" { "xmem" } else { "on xmem" };
+    let kind = if b.name.eq_ignore_ascii_case(kind) { String::new() } else { format!(" · {kind}") };
+    app.set_game_sub(ss(format!("{}{kind} · {wine} · {console}", b.name)));
+    let art = game.join("xbs_splash.png");
+    if art.exists() {
+        app.set_art(Image::load_from_path(&art).unwrap_or_default());
+        app.set_has_art(true);
+    } else {
+        app.set_has_art(false);
+    }
+    refresh_live(app, st);
+    let launch = launch_rows(st, &b);
+    app.set_launch(model(launch));
+    refresh_checks(app, st);
+    refresh_sheet(app, st);
+}
+
+/// What changes every tick: buttons, status, progress, performance.
+fn refresh_live(app: &App, st: &mut State) {
+    let playing = st.playing();
+    app.set_playing(playing);
+    app.set_busy(st.busy());
+    let (text, state) = if st.busy() {
+        (tasks::title(&st.job.as_ref().unwrap().mode).to_string(), "busy")
+    } else {
+        match st.game_state {
+            "starting" => ("Starting".into(), "busy"),
+            "running" => ("● Playing".into(), "good"),
+            "stopping" => ("Stopping".into(), "busy"),
+            _ => ("Ready".into(), ""),
+        }
+    };
+    app.set_status_text(ss(text));
+    app.set_status_state(ss(state));
+    app.set_play_text(ss(match st.game_state {
+        "running" => "Playing",
+        "starting" => "Starting…",
+        _ => "Play",
+    }));
+    app.set_play_enabled(!playing && !st.busy());
+    match &st.progress {
+        Some((v, t, c)) => {
+            app.set_progress_visible(true);
+            app.set_progress_value(*v);
+            app.set_progress_text(ss(t));
+            app.set_progress_cancellable(*c);
+        }
+        None => app.set_progress_visible(false),
+    }
+    match (&st.frame, playing) {
+        (Some(f), true) => {
+            app.set_fps_big(ss(format!("{:.0} fps", f.fps)));
+            app.set_fps_detail(ss(format!("{:.1} ms a frame · CPU {:.1} · GPU {:.1}\n{:.0} draws{}", f.ms, f.cpu, f.gpu, f.draws, if f.dropped > 0.0 { format!(" · {:.0} dropped", f.dropped) } else { String::new() })));
+        }
+        _ => {
+            app.set_fps_big(ss("—"));
+            app.set_fps_detail(ss(if playing { "waiting for the first frame" } else { "not running" }));
+        }
+    }
+}
+
+fn refresh_checks(app: &App, st: &mut State) {
+    let Some(b) = st.build() else { return };
+    let rows: Vec<Check> = backend::checks(&st.l, &b)
+        .into_iter()
+        .map(|c| Check { key: ss(c.key), ok: c.ok, title: ss(c.title), detail: ss(c.detail), action: ss(c.action) })
+        .collect();
+    app.set_checks(model(rows));
+    let ups = st.updates.lock().unwrap().clone();
+    let mut parts = vec![];
+    if let Some((n, subj)) = ups.get("xmem") {
+        parts.push(format!("xmem: {n} new ({})", subj.first().cloned().unwrap_or_default()));
+    }
+    for x in &st.l.cfg.builds {
+        if let Some((n, _)) = ups.get(&x.id) {
+            parts.push(format!("{}: {n} new", x.name));
+        }
+    }
+    if !backend::is_git(&st.l) && st.l.xmem().join("run.sh").exists() {
+        parts.push("xmem is not connected to GitHub yet".into());
+    }
+    app.set_update_note(ss(parts.join(" · ")));
+    let recent: Vec<SharedString> = backend::sessions(&st.l, &b, 4)
+        .iter()
+        .take(3)
+        .map(|s| ss(format!("{} · {} · {} · {}", util::ago(s.when), util::minutes(s.seconds), if s.median_ms > 0.0 { format!("{:.0} fps median", 1000.0 / s.median_ms) } else { "no world frames".into() }, s.end)))
+        .collect();
+    app.set_recent(model(recent));
+}
+
+fn refresh_sheet(app: &App, st: &mut State) {
+    let Some(b) = st.build() else { return };
+    match app.get_sheet().as_str() {
+        "settings" => {
+            let search = app.get_search().to_string();
+            let g = settings_groups(st, &b, &search);
+            app.set_groups(model(g));
+            let (sw, note) = switch_rows(st, &b, &search);
+            app.set_switches(model(sw));
+            app.set_switches_note(ss(note));
+            app.set_extra_env(ss(&b.extra));
+        }
+        "saves" => refresh_saves(app, st, &b),
+        "builds" => refresh_builds(app, st),
+        "logs" => {
+            app.set_log_tab(st.log_tab);
+            app.set_game_log(ss(st.game_lines.iter().rev().take(200).rev().cloned().collect::<Vec<_>>().join("\n")));
+            app.set_jobs_log(ss(st.job_lines.iter().rev().take(200).rev().cloned().collect::<Vec<_>>().join("\n")));
+            let items: Vec<Item> = backend::sessions(&st.l, &b, 30)
+                .iter()
+                .map(|s| Item {
+                    key: ss(&s.log),
+                    title: ss(format!("{} · {}", util::ago(s.when), util::minutes(s.seconds))),
+                    detail: ss(format!("{} · best {} · {}", if s.median_ms > 0.0 { format!("{:.0} fps median", 1000.0 / s.median_ms) } else { "no world frames".into() }, if s.best_ms > 0.0 { format!("{:.0} fps", 1000.0 / s.best_ms) } else { "—".into() }, s.end)),
+                    icon: icon("history"),
+                    action: ss("Open"),
+                    primary: false,
+                    current: false,
+                })
+                .collect();
+            app.set_sessions(model(items));
+        }
+        _ => {}
+    }
+}
+
+fn title_id(l: &Laurel) -> String {
+    model::game_info(&l.game()).2
+}
+
+fn refresh_saves(app: &App, st: &mut State, b: &Build) {
+    let l = &st.l;
+    let title = title_id(l);
+    let mine = saves::save_set(&b.name, &l.saves(b), &title);
+    let mut items: Vec<Item> = mine
+        .containers
+        .iter()
+        .map(|c| Item { key: ss(""), title: ss(saves::friendly(&c.name)), detail: ss(format!("version {} · {} · saved {}", c.version, util::human(c.size), util::ago(c.modified))), icon: icon("save"), action: ss(""), primary: false, current: false })
+        .collect();
+    if mine.has_settings {
+        items.push(Item { key: ss(""), title: ss("Game settings"), detail: ss("storage/settings"), icon: icon("sliders"), action: ss(""), primary: false, current: false });
+    }
+    if items.is_empty() {
+        items.push(Item { key: ss(""), title: ss("No saves yet"), detail: ss("Import some below, or play."), icon: icon("save"), action: ss(""), primary: false, current: false });
+    }
+    app.set_saves_mine(model(items));
+    let mut known: Vec<(String, PathBuf)> = l.cfg.builds.iter().filter(|x| x.id != b.id).map(|x| (format!("Build · {}", x.name), l.saves(x))).collect();
+    known.push(("xmem's own data folder".into(), l.xmem().join("local/data")));
+    for e in std::fs::read_dir(util::data_home().join("laurel")).into_iter().flatten().flatten() {
+        known.push((format!("Old Laurel profile {}", e.file_name().to_string_lossy()), e.path().join("data")));
+    }
+    st.sources = saves::find_sources(&known, &title, &l.saves(b));
+    let src: Vec<Item> = st
+        .sources
+        .iter()
+        .enumerate()
+        .map(|(i, s)| Item { key: ss(i.to_string()), title: ss(&s.label), detail: ss(format!("{} story save{} · newest {} · {}", s.story(), if s.story() == 1 { "" } else { "s" }, util::ago(s.newest()), s.root.display())), icon: icon("import"), action: ss("Import"), primary: false, current: false })
+        .collect();
+    app.set_saves_sources(model(src));
+    let bks: Vec<Item> = saves::backups(&st.l.backups(b))
+        .iter()
+        .take(12)
+        .map(|p| Item {
+            key: ss(p.display().to_string()),
+            title: ss(p.file_stem().unwrap_or_default().to_string_lossy().replacen('-', " ", 2)),
+            detail: ss(format!("{} · {}", util::human(std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)), util::ago(util::mtime(p)))),
+            icon: icon("history"),
+            action: ss("Restore"),
+            primary: false,
+            current: false,
+        })
+        .collect();
+    app.set_saves_backups(model(bks));
+}
+
+fn refresh_builds(app: &App, st: &mut State) {
+    let l = &st.l;
+    let ups = st.updates.lock().unwrap().clone();
+    let items: Vec<Item> = l
+        .cfg
+        .builds
+        .iter()
+        .map(|x| {
+            let src = l.source(x);
+            let exe = l.exe(x);
+            let up = ups.get(if x.kind == "xmem" { "xmem" } else { &x.id });
+            let nvidia = x.kind == "repo" && model::is_nvidia(&src);
+            let state = if !src.exists() {
+                "source missing".to_string()
+            } else if exe.exists() {
+                format!("built · {}", exe.file_name().unwrap_or_default().to_string_lossy())
+            } else if nvidia {
+                "NVIDIA build: not built automatically".into()
+            } else {
+                "not built".into()
+            };
+            let git = if src.join(".git").exists() { " · git" } else { "" };
+            let (action, primary) = if up.is_some() { ("Update", true) } else if !exe.exists() && src.exists() { ("Build", !nvidia) } else { ("Rebuild", false) };
+            Item {
+                key: ss(&x.id),
+                title: ss(format!("{}{}", x.name, if x.kind == "xmem" { "  (the runtime)" } else { "" })),
+                detail: ss(format!("{state}{git}{}", up.map(|(n, _)| format!(" · {n} new on GitHub")).unwrap_or_default())),
+                icon: icon(if x.kind == "xmem" { "layers" } else { "build" }),
+                action: ss(action),
+                primary,
+                current: x.id == l.cfg.current,
+            }
+        })
+        .collect();
+    app.set_builds(model(items));
+    st.sel = st.sel.min(l.cfg.builds.len().saturating_sub(1));
+    if let Some(x) = l.cfg.builds.get(st.sel) {
+        app.set_build_index(st.sel as i32);
+        app.set_b_name(ss(&x.name));
+        app.set_b_source(ss(if x.kind == "xmem" { l.xmem().display().to_string() } else { x.source.clone() }));
+        app.set_b_exe(ss(&x.exe));
+        let cloned = x.kind == "repo" && Path::new(&x.source).starts_with(l.home.join("repos")) && Path::new(&x.source).symlink_metadata().is_ok_and(|m| m.is_dir()) && !Path::new(&x.source).parent().is_some_and(|p| p != l.home.join("repos"));
+        app.set_build_removable(x.kind != "xmem");
+        app.set_remove_confirm(ss(if cloned { "Click again: remove and delete the clone" } else { "Click again to remove" }));
+        app.set_b_detail(ss(format!("{} · saves in {} · exe {}", if x.kind == "xmem" { "the xmem runtime's own build" } else { "a repo run on the xmem runtime" }, l.saves(x).display(), l.exe(x).display())));
+    }
+    app.set_globals(model(global_rows(st)));
+    let left: Vec<Item> = st
+        .leftovers
+        .iter()
+        .enumerate()
+        .map(|(i, o)| Item { key: ss(i.to_string()), title: ss(format!("{} · {}", o.label, util::human(o.size))), detail: ss(&o.detail), icon: icon("folder"), action: ss("Remove"), primary: false, current: false })
+        .collect();
+    app.set_leftovers(model(left));
+    app.set_leftovers_note(ss(&st.leftovers_note));
+}
+
+// -------------------------------------------------------------------------------------- jobs
+fn start_next(st: &mut State) {
+    if st.job.is_some() {
+        return;
+    }
+    let Some((mode, id)) = st.queue.pop_front() else {
+        if let Some(pid) = st.play_after.take() {
+            launch(st, &pid);
+        }
+        return;
+    };
+    let l = &st.l;
+    let x = l.xmem();
+    let cmd = match mode.as_str() {
+        "clone" => {
+            let name = id.trim_end_matches('/').trim_end_matches(".git").rsplit('/').next().unwrap_or("repo").to_string();
+            Some(backend::Cmd { argv: vec!["git".into(), "clone".into(), "--progress".into(), "--filter=blob:none".into(), id.clone(), l.home.join("repos").join(name).display().to_string()], env: vec![], cwd: l.home.clone() })
+        }
+        "getxmem" => Some(backend::Cmd { argv: vec!["git".into(), "clone".into(), "--progress".into(), model::XMEM_URL.into(), l.home.join("xmem").display().to_string()], env: vec![], cwd: l.home.clone() }),
+        "pull" => l.cfg.builds.iter().find(|b| b.id == id).map(|b| backend::Cmd {
+            argv: vec![
+                "bash".into(),
+                "-c".into(),
+                r#"set -e; git fetch -q; if ! git diff --quiet; then echo "local changes: not updating"; exit 1; fi; git merge -q --ff-only @{u}; echo "xmem at $(git log -1 --format='%h %s')""#.into(),
+            ],
+            env: vec![],
+            cwd: l.source(b),
+        }),
+        _ => {
+            let b = l.cfg.builds.iter().find(|b| b.id == id).cloned().or_else(|| l.current().cloned());
+            b.and_then(|b| {
+                if ["shaders", "warm", "play"].contains(&mode.as_str()) && !l.cfg.game_dir.is_empty() {
+                    backend::set_conf(l, "GAME", Some(&l.cfg.game_dir));
+                }
+                backend::command(l, &b, &mode)
+            })
+        }
+    };
+    let Some(cmd) = cmd else {
+        st.flash(&format!("{mode}: not available here"), false);
+        st.queue.clear();
+        return;
+    };
+    let total = st.l.cfg.builds.iter().find(|b| b.id == id).map(|b| backend::meta(&st.l, b)["shader_total"].as_u64().unwrap_or(26000)).unwrap_or(26000);
+    st.job_last.clear();
+    st.job = Some(tasks::Job::start(&mode, &id, cmd, total));
+    st.job_started = Some(Instant::now());
+    let _ = x;
+}
+
+fn finish_job(st: &mut State, ok: bool, message: String) {
+    let job = st.job.take().unwrap();
+    let (mode, id) = (job.mode.clone(), job.build.clone());
+    let b = st.l.cfg.builds.iter().find(|b| b.id == id).cloned();
+    let mut ok = ok;
+    let mut message = message;
+    if mode == "lsfg" {
+        let ran_long = st.job_started.is_some_and(|t| t.elapsed() > Duration::from_secs(8)) && *job.cancelled.lock().unwrap();
+        let err = st.job_last.iter().rev().find(|l| l.trim_start().starts_with('-') && !l.contains("Unknown key")).map(|l| l.trim_start_matches([' ', '-']).to_string());
+        if ran_long || (ok && err.is_none()) {
+            backend::lsfg_record(&st.l, true, "lsfg-vk works with your Lossless.dll");
+            ok = true;
+            message = "lsfg-vk works".into();
+        } else {
+            let why = err.unwrap_or_else(|| "it failed".into());
+            backend::lsfg_record(&st.l, false, &format!("lsfg-vk cannot use your Lossless.dll: {why}"));
+            ok = false;
+            message = format!("lsfg-vk cannot use your Lossless.dll: {why}");
+        }
+    }
+    if ok {
+        match mode.as_str() {
+            "shaders" => {
+                if let Some(b) = &b {
+                    if let Some(h) = backend::exe_hash(&st.l.exe(b)) {
+                        backend::set_meta(&st.l, b, &[("shaders_for", serde_json::json!(h))]);
+                    }
+                }
+            }
+            "clone" | "getxmem" => {
+                if mode == "getxmem" {
+                    st.l.cfg.xmem_dir = st.l.home.join("xmem").display().to_string();
+                    backend::first_conf(&st.l);
+                    st.enqueue("setup", "xmem");
+                }
+                let added = st.l.discover();
+                st.l.save();
+                if st.l.cfg.auto_build {
+                    let new: Vec<String> = st.l.cfg.builds.iter().filter(|b| added.contains(&b.name) && !model::is_nvidia(&st.l.source(b))).map(|b| b.id.clone()).collect();
+                    for id in new {
+                        st.enqueue("build", &id);
+                    }
+                }
+            }
+            "update" | "pull" => {
+                st.updates.lock().unwrap().remove(if mode == "update" { "xmem" } else { &id });
+                st.catalogs.clear();
+            }
+            "warm" => {
+                if let Some(b) = &b {
+                    backend::count_native(&st.l, b);
+                }
+            }
+            _ => {}
+        }
+    }
+    let label = format!("{}: {message}", tasks::title(&mode));
+    if ok {
+        if st.queue.is_empty() && st.play_after.is_none() {
+            st.flash(&label, true);
+        }
+    } else {
+        st.queue.clear();
+        st.play_after = None;
+        st.flash(&label, false);
+    }
+}
+
+fn launch(st: &mut State, id: &str) {
+    let Some(b) = st.l.cfg.builds.iter().find(|b| b.id == id).cloned() else { return };
+    if !st.l.cfg.game_dir.is_empty() {
+        backend::set_conf(&st.l, "GAME", Some(&st.l.cfg.game_dir));
+    }
+    match backend::launch(&st.l, &b) {
+        Ok((child, log)) => {
+            st.game = Some(child);
+            st.log_path = Some(log);
+            st.log_pos = 0;
+            st.game_state = "starting";
+            st.frame = None;
+            st.warm_t0 = None;
+            st.game_lines.clear();
+        }
+        Err(e) => st.flash(&format!("Could not start: {e}"), false),
+    }
+}
+
+fn play(st: &mut State) {
+    let Some(b) = st.build() else { return };
+    if st.busy() || st.playing() {
+        return;
+    }
+    if st.l.cfg.game_dir.is_empty() {
+        st.flash("Choose your game first (Builds → Game folder)", false);
+        return;
+    }
+    if !st.l.exe(&b).exists() {
+        st.enqueue("build", &b.id);
+        st.play_after = Some(b.id.clone());
+    } else {
+        launch(st, &b.id);
+        return;
+    }
+    start_next(st);
+}
+
+fn pick(st: &State, title: &str, dir: bool, then: fn(PathBuf) -> Async) {
+    let q = st.asyncs.clone();
+    let title = title.to_string();
+    std::thread::spawn(move || {
+        let mut c = std::process::Command::new("zenity");
+        c.args(["--file-selection", &format!("--title={title}")]);
+        if dir {
+            c.arg("--directory");
+        }
+        if let Ok(out) = c.output() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if out.status.success() && !p.is_empty() {
+                q.lock().unwrap().push_back(then(PathBuf::from(p)));
+            }
+        }
+    });
+}
+
+fn save_to(st: &State, title: &str, name: &str, then: fn(PathBuf) -> Async) {
+    let q = st.asyncs.clone();
+    let (title, name) = (title.to_string(), name.to_string());
+    std::thread::spawn(move || {
+        if let Ok(out) = std::process::Command::new("zenity").args(["--file-selection", "--save", "--confirm-overwrite", &format!("--title={title}"), &format!("--filename={name}")]).output() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if out.status.success() && !p.is_empty() {
+                q.lock().unwrap().push_back(then(PathBuf::from(p)));
+            }
+        }
+    });
+}
+
+fn find_leftovers(st: &mut State) {
+    st.leftovers_note = "Looking…".into();
+    let q = st.asyncs.clone();
+    let l = Laurel { home: st.l.home.clone(), cfg: st.l.cfg.clone() };
+    std::thread::spawn(move || {
+        let v = cleanup::find(&l);
+        q.lock().unwrap().push_back(Async::Leftovers(v));
+    });
+}
+
+fn check_updates(st: &mut State) {
+    st.last_update_check = Some(Instant::now());
+    let ups = st.updates.clone();
+    let x = st.l.xmem();
+    let repos: Vec<(String, PathBuf)> = st.l.cfg.builds.iter().filter(|b| b.kind == "repo").map(|b| (b.id.clone(), st.l.source(b))).filter(|(_, p)| p.join(".git").exists()).collect();
+    std::thread::spawn(move || {
+        if let Some((n, s)) = backend::check_update(&x) {
+            let mut g = ups.lock().unwrap();
+            if n > 0 { g.insert("xmem".into(), (n, s)); } else { g.remove("xmem"); }
+        }
+        for (id, p) in repos {
+            let ok = std::process::Command::new("git").arg("-C").arg(&p).args(["fetch", "-q"]).status().is_ok_and(|s| s.success());
+            if !ok {
+                continue;
+            }
+            let out = std::process::Command::new("git").arg("-C").arg(&p).args(["log", "--format=%s", "HEAD..@{u}"]).output();
+            let subjects: Vec<String> = out.map(|o| String::from_utf8_lossy(&o.stdout).lines().map(String::from).collect()).unwrap_or_default();
+            let mut g = ups.lock().unwrap();
+            if subjects.is_empty() { g.remove(&id); } else { g.insert(id, (subjects.len(), subjects.into_iter().take(3).collect())); }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------------- the tick
+fn tick(app: &App, st: &mut State) {
+    let mut changed = false;
+    // job output
+    if let Some(job) = &st.job {
+        let events: Vec<tasks::Event> = job.events.lock().unwrap().drain(..).collect();
+        let (mode, id) = (job.mode.clone(), job.build.clone());
+        if mode == "lsfg" && st.job_started.is_some_and(|t| t.elapsed() > Duration::from_secs(8)) && !*job.cancelled.lock().unwrap() {
+            job.cancel(); // still running after 8 s: it works
+        }
+        for e in events {
+            match e {
+                tasks::Event::Line(line) => {
+                    if mode == "warm" || mode == "shaders" {
+                        if let Some(b) = st.l.cfg.builds.iter().find(|b| b.id == id) {
+                            backend::note_warm_line(&st.l, b, &line);
+                            if let Some(c) = regex::Regex::new(r"(\d+) shaders in the cache, (\d+) do not translate").unwrap().captures(&line) {
+                                let total = c[1].parse::<u64>().unwrap_or(0) + c[2].parse::<u64>().unwrap_or(0);
+                                backend::set_meta(&st.l, b, &[("shader_total", serde_json::json!(total))]);
+                            }
+                        }
+                    }
+                    st.job_last.push(line.clone());
+                    if st.job_last.len() > 40 {
+                        st.job_last.remove(0);
+                    }
+                    st.job_lines.push_back(line);
+                    if st.job_lines.len() > 2000 {
+                        st.job_lines.pop_front();
+                    }
+                }
+                tasks::Event::Progress { done, total, text } => {
+                    st.progress = Some((if total > 0 { done as f32 / total as f32 } else { -1.0 }, text, true));
+                    st.hide_at = None;
+                }
+                tasks::Event::Done { ok, message } => {
+                    finish_job(st, ok, message);
+                    start_next(st);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    // async answers (pickers)
+    let asyncs: Vec<Async> = st.asyncs.lock().unwrap().drain(..).collect();
+    for a in asyncs {
+        changed = true;
+        let title = title_id(&st.l);
+        let b = st.build();
+        match a {
+            Async::GameDir(p) => {
+                st.l.cfg.game_dir = p.display().to_string();
+                st.l.save();
+            }
+            Async::LinkRepo(p) => {
+                let at = st.l.home.join("repos").join(p.file_name().unwrap_or_default());
+                let _ = std::os::unix::fs::symlink(&p, &at);
+                let added = st.l.discover();
+                st.l.save();
+                st.flash(&if added.is_empty() { "No buildable repo found there".to_string() } else { format!("Added {}", added.join(", ")) }, !added.is_empty());
+            }
+            Async::SavesFolder(p) => {
+                if let (Some(b), Some(root)) = (&b, saves::locate(&p, &title)) {
+                    match saves::import_set(&root, &st.l.saves(b), &title, true, &st.l.backups(b)) {
+                        Ok(_) => st.flash("Saves imported (yours were backed up first)", true),
+                        Err(e) => st.flash(&format!("Import failed: {e}"), false),
+                    }
+                } else {
+                    st.flash("No saves of this game in or around that folder", false);
+                }
+            }
+            Async::SavesFile(p) => {
+                if let Some(b) = &b {
+                    match saves::import_archive(&p, &st.l.saves(b), &title, &st.l.backups(b)) {
+                        Ok(_) => st.flash("Saves restored (yours were backed up first)", true),
+                        Err(e) => st.flash(&format!("Restore failed: {e}"), false),
+                    }
+                }
+            }
+            Async::Leftovers(v) => {
+                let total: u64 = v.iter().map(|o| o.size).sum();
+                st.leftovers_note = if v.is_empty() { "Nothing to clean up.".into() } else { format!("{} things, {} in all. Remove each with its button.", v.len(), util::human(total)) };
+                st.leftovers = v;
+            }
+            Async::Removed(label, r) => {
+                match r {
+                    Ok(()) => st.flash(&format!("Removed {label}"), true),
+                    Err(e) => st.flash(&format!("Could not remove {label}: {e}"), false),
+                }
+                find_leftovers(st);
+            }
+            Async::ExportTo(p) => {
+                if let Some(b) = &b {
+                    let dir = p.parent().unwrap_or(Path::new("/")).to_path_buf();
+                    match saves::backup(&st.l.saves(b), &title, &dir, "export") {
+                        Ok(Some(made)) => {
+                            let _ = std::fs::rename(&made, &p);
+                            st.flash(&format!("Exported to {}", p.display()), true);
+                        }
+                        Ok(None) => st.flash("Nothing to export yet", false),
+                        Err(e) => st.flash(&format!("Export failed: {e}"), false),
+                    }
+                }
+            }
+        }
+    }
+    // once a second: the game, its log, the theme
+    if st.last_slow.elapsed() >= Duration::from_secs(1) {
+        st.last_slow = Instant::now();
+        let alive = st.game.as_mut().is_some_and(|c| c.try_wait().ok().flatten().is_none());
+        let running = backend::game_running();
+        let before = st.game_state;
+        st.game_state = if running {
+            "running"
+        } else if alive {
+            if st.game_state == "stopping" { "stopping" } else { "starting" }
+        } else {
+            st.game = None;
+            "idle"
+        };
+        if before != st.game_state {
+            changed = true;
+            if st.game_state == "idle" && st.startup {
+                st.startup = false;
+                st.progress = None;
+            }
+        }
+        follow_log(st);
+        let stamp = theme::stamp();
+        if stamp != st.theme_stamp {
+            st.theme_stamp = stamp;
+            theme::apply(&app.global::<Theme>(), &theme::load());
+        }
+        if st.l.cfg.auto_update && st.last_update_check.is_none_or(|t| t.elapsed() > Duration::from_secs(1800)) {
+            check_updates(st);
+        }
+        // updates found and nothing running: apply them
+        if st.l.cfg.auto_update && !st.busy() && !st.playing() && st.queue.is_empty() {
+            let ups = st.updates.lock().unwrap().clone();
+            if ups.contains_key("xmem") && backend::is_git(&st.l) {
+                st.enqueue("update", "xmem");
+            }
+            for b in st.l.cfg.builds.iter().filter(|b| b.kind == "repo" && ups.contains_key(&b.id)) {
+                st.queue.push_back(("pull".into(), b.id.clone()));
+                st.queue.push_back(("build".into(), b.id.clone()));
+            }
+            if !st.queue.is_empty() {
+                st.updates.lock().unwrap().clear();
+                start_next(st);
+                changed = true;
+            }
+        }
+        if changed || st.game_state != "idle" {
+            refresh_checks(app, st);
+        }
+    }
+    if st.hide_at.is_some_and(|t| Instant::now() >= t) && st.job.is_none() {
+        st.progress = None;
+        st.hide_at = None;
+    }
+    if changed {
+        refresh(app, st);
+    } else {
+        refresh_live(app, st);
+    }
+}
+
+fn follow_log(st: &mut State) {
+    let Some(b) = st.build() else { return };
+    let path = st.log_path.clone().or_else(|| backend::latest_log(&st.l, &b));
+    let Some(path) = path else { return };
+    let Ok(meta) = std::fs::metadata(&path) else { return };
+    if st.log_path.as_ref() != Some(&path) {
+        st.log_path = Some(path.clone());
+        st.log_pos = meta.len().saturating_sub(30000);
+    }
+    let size = meta.len();
+    if size < st.log_pos {
+        st.log_pos = 0;
+    }
+    if size == st.log_pos {
+        return;
+    }
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(&path) else { return };
+    let _ = f.seek(SeekFrom::Start(st.log_pos));
+    let mut buf = vec![];
+    let _ = f.take(4_000_000).read_to_end(&mut buf);
+    st.log_pos += buf.len() as u64;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let warm = regex::Regex::new(r"^\s*(\d+) of (\d+), (\d+) s").unwrap();
+    for raw in text.lines() {
+        let line = backend::strip_ansi(raw);
+        if let Some(fr) = backend::parse_frame(&line) {
+            st.frame = Some(fr);
+            if st.startup {
+                st.startup = false;
+                st.flash("In game", true);
+            }
+            continue;
+        }
+        if line.contains("native pipelines on disk") {
+            backend::note_warm_line(&st.l, &b, &line);
+        }
+        if st.game_state != "idle" {
+            if let Some(c) = warm.captures(&line) {
+                let (d, t, s): (u64, u64, u64) = (c[1].parse().unwrap_or(0), c[2].parse().unwrap_or(1), c[3].parse().unwrap_or(0));
+                let (d0, s0) = *st.warm_t0.get_or_insert((d, s));
+                let eta = if d > d0 && s > s0 { let left = (t - d.min(t)) as f64 / ((d - d0) as f64 / (s - s0) as f64); if left > 60.0 { format!(" · about {} min left", left as u64 / 60 + 1) } else { format!(" · {} s left", left as u64) } } else { String::new() };
+                st.startup = true;
+                st.progress = Some((d as f32 / t.max(1) as f32, format!("First start of this build: making the game's pipelines · {d} of {t}{eta}"), false));
+                st.hide_at = None;
+            }
+        }
+        if !line.contains(" TRACE ") && !line.contains(" DEBUG ") {
+            st.game_lines.push_back(line);
+            if st.game_lines.len() > 1500 {
+                st.game_lines.pop_front();
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------ wiring
+fn wire(app: &App, s: &S) {
+    macro_rules! cb {
+        ($method:ident, |$st:ident, $app:ident $(, $arg:ident : $t:ty)*| $body:block) => {{
+            let s = s.clone();
+            let w = app.as_weak();
+            app.$method(move |$($arg: $t),*| {
+                let Some($app) = w.upgrade() else { return };
+                let mut guard = s.borrow_mut();
+                let $st: &mut State = &mut guard;
+                $body
+            });
+        }};
+    }
+    cb!(on_profile_chosen, |st, app, i: i32| {
+        if let Some(b) = st.l.cfg.builds.get(i as usize) {
+            st.l.cfg.current = b.id.clone();
+            st.l.save();
+            st.log_path = None;
+            st.frame = None;
+            st.game_lines.clear();
+        }
+        refresh(&app, st);
+    });
+    cb!(on_preset_chosen, |st, app, i: i32| {
+        let i = i as usize;
+        if i >= st.preset_offset {
+            if let (Some(p), Some(b)) = (st.preset_list.get(i - st.preset_offset).cloned(), st.build()) {
+                let cat = st.catalog(&b);
+                let mut skipped = vec![];
+                st.edit(|b| skipped = presets::apply(b, &p, &cat));
+                st.flash(&format!("Preset {} applied{}", p.name, if skipped.is_empty() { String::new() } else { format!(" · left out: {}", skipped.join(", ")) }), true);
+            }
+        }
+        refresh(&app, st);
+    });
+    cb!(on_play, |st, app| {
+        play(st);
+        refresh(&app, st);
+    });
+    cb!(on_stop, |st, app| {
+        st.game_state = "stopping";
+        backend::stop(&st.l);
+        refresh_live(&app, st);
+    });
+    cb!(on_cancel, |st, app| {
+        st.queue.clear();
+        st.play_after = None;
+        if let Some(j) = &st.job {
+            if j.mode == "shaders" || j.mode == "warm" {
+                backend::stop(&st.l);
+            }
+            j.cancel();
+        }
+        refresh_live(&app, st);
+    });
+    cb!(on_opened, |st, app, _which: SharedString| {
+        refresh_sheet(&app, st);
+    });
+    cb!(on_opt_toggled, |st, app, id: SharedString, v: bool| {
+        match id.as_str() {
+            "g:autoupdate" => st.l.cfg.auto_update = v,
+            "g:autobuild" => st.l.cfg.auto_build = v,
+            _ => {
+                if let Some(d) = options::def(&id) {
+                    if let Kind::Toggle(on, off) = d.kind {
+                        let val = match d.target {
+                            Target::Hud | Target::Mute => Some(if v { "1" } else { "0" }),
+                            _ => if v { on } else { off },
+                        };
+                        st.edit(|b| options::set(b, d.target, val));
+                    }
+                }
+            }
+        }
+        st.l.save();
+        refresh(&app, st);
+    });
+    cb!(on_opt_chosen, |st, app, id: SharedString, i: i32| {
+        if id.as_str() == "g:wine" {
+            let protons = backend::protons();
+            if i == 0 {
+                backend::set_conf(&st.l, "PROTON", None);
+                backend::set_conf(&st.l, "USE_SYSTEM_WINE", Some("1"));
+            } else if let Some(p) = protons.get(i as usize - 1) {
+                backend::set_conf(&st.l, "USE_SYSTEM_WINE", None);
+                backend::set_conf(&st.l, "PROTON", Some(&p.display().to_string()));
+            }
+            st.flash("Wine changed: run Set up (Status) to make its prefix", true);
+        }
+        if let Some(d) = options::def(&id) {
+            if let Kind::Choice(list) = d.kind {
+                if let Some((_, v)) = list.get(i as usize) {
+                    st.edit(|b| options::set(b, d.target, *v));
+                }
+            }
+        }
+        refresh(&app, st);
+    });
+    cb!(on_opt_text, |st, app, id: SharedString, t: SharedString| {
+        match id.as_str() {
+            "g:game" => st.l.cfg.game_dir = t.trim().to_string(),
+            "g:xmem" => st.l.cfg.xmem_dir = t.trim().to_string(),
+            _ => {}
+        }
+        st.l.save();
+        refresh(&app, st);
+    });
+    cb!(on_opt_action, |st, app, id: SharedString| {
+        match id.as_str() {
+            "VICTORY_FSR_4K" => {
+                st.enqueue("fsr4", &st.l.cfg.current.clone());
+                start_next(st);
+            }
+            "fg" => {
+                st.enqueue("lsfg", &st.l.cfg.current.clone());
+                start_next(st);
+            }
+            "g:pickgame" => pick(st, "Your dump of the game", true, Async::GameDir),
+            "g:home" => util::open(&st.l.home),
+            _ => {}
+        }
+        refresh(&app, st);
+    });
+    cb!(on_fix, |st, app, key: SharedString| {
+        let cur = st.l.cfg.current.clone();
+        match key.as_str() {
+            "all" => {
+                st.enqueue("shaders", &cur);
+                st.enqueue("warm", &cur);
+            }
+            "update" => {
+                let ups = st.updates.lock().unwrap().clone();
+                if !backend::is_git(&st.l) || ups.contains_key("xmem") {
+                    st.enqueue("update", "xmem");
+                }
+                for b in st.l.cfg.builds.iter().filter(|b| ups.contains_key(&b.id)) {
+                    st.queue.push_back(("pull".into(), b.id.clone()));
+                    st.queue.push_back(("build".into(), b.id.clone()));
+                }
+                st.updates.lock().unwrap().clear();
+            }
+            "runtime" if !st.l.xmem().join("run.sh").exists() => st.enqueue("getxmem", "xmem"),
+            "runtime" | "wine" => st.enqueue("setup", &cur),
+            "game" => pick(st, "Your dump of the game", true, Async::GameDir),
+            "build" | "shaders" | "warm" => st.enqueue(&key, &cur),
+            _ => {}
+        }
+        start_next(st);
+        refresh(&app, st);
+    });
+    cb!(on_searched, |st, app, _t: SharedString| {
+        refresh_sheet(&app, st);
+    });
+    cb!(on_switch_edited, |st, app, name: SharedString, v: SharedString| {
+        st.edit(|b| {
+            if v.trim().is_empty() {
+                b.values.remove(name.as_str());
+            } else {
+                b.values.insert(name.to_string(), v.trim().to_string());
+            }
+        });
+        refresh(&app, st);
+    });
+    cb!(on_extra_edited, |st, app, v: SharedString| {
+        st.edit(|b| b.extra = v.trim().to_string());
+        refresh(&app, st);
+    });
+    cb!(on_preset_save, |st, app, name: SharedString| {
+        if let Some(b) = st.build() {
+            let p = presets::Preset { name: name.trim().to_string(), desc: String::new(), console: b.console.clone(), values: b.values.clone(), extra: b.extra.clone(), origin: presets::Origin::Own };
+            let _ = presets::save_own(&st.l.home.join("presets"), &p);
+            st.edit(|b| {
+                b.preset = p.name.clone();
+                b.preset_sig = presets::signature(b);
+            });
+            st.flash(&format!("Saved preset {}", p.name), true);
+        }
+        refresh(&app, st);
+    });
+    cb!(on_preset_delete, |st, app| {
+        if let Some(b) = st.build() {
+            let _ = std::fs::remove_file(presets::file_for(&st.l.home.join("presets"), &b.preset));
+            st.edit(|b| b.preset.clear());
+        }
+        refresh(&app, st);
+    });
+    cb!(on_item_act, |st, app, panel: SharedString, key: SharedString| {
+        let b = st.build();
+        let title = title_id(&st.l);
+        match (panel.as_str(), key.as_str()) {
+            ("saves", "backup") => {
+                if let Some(b) = &b {
+                    match saves::backup(&st.l.saves(b), &title, &st.l.backups(b), "manual") {
+                        Ok(Some(_)) => st.flash("Backed up", true),
+                        Ok(None) => st.flash("Nothing to back up yet", false),
+                        Err(e) => st.flash(&format!("Backup failed: {e}"), false),
+                    }
+                }
+            }
+            ("saves", "export") => {
+                let name = format!("{}-saves.zip", b.as_ref().map(|b| b.id.clone()).unwrap_or_default());
+                save_to(st, "Export saves", &name, Async::ExportTo);
+            }
+            ("saves", "folder") => pick(st, "A folder with saves", true, Async::SavesFolder),
+            ("saves", "file") => pick(st, "A Laurel backup or export (.zip)", false, Async::SavesFile),
+            ("import", i) => {
+                if let (Some(b), Some(src)) = (&b, i.parse::<usize>().ok().and_then(|i| st.sources.get(i))) {
+                    let root = src.root.clone();
+                    let label = src.label.clone();
+                    match saves::import_set(&root, &st.l.saves(b), &title, true, &st.l.backups(b)) {
+                        Ok(_) => st.flash(&format!("Imported {label} (yours were backed up first)"), true),
+                        Err(e) => st.flash(&format!("Import failed: {e}"), false),
+                    }
+                }
+            }
+            ("restore", path) => {
+                if let Some(b) = &b {
+                    match saves::import_archive(Path::new(path), &st.l.saves(b), &title, &st.l.backups(b)) {
+                        Ok(_) => st.flash("Restored (yours were backed up first)", true),
+                        Err(e) => st.flash(&format!("Restore failed: {e}"), false),
+                    }
+                }
+            }
+            ("builds", "link") => pick(st, "A repo (or a folder of them)", true, Async::LinkRepo),
+            ("builds", "rescan") => {
+                let added = st.l.discover();
+                st.l.save();
+                if st.l.cfg.auto_build {
+                    let new: Vec<String> = st.l.cfg.builds.iter().filter(|b| added.contains(&b.name) && !model::is_nvidia(&st.l.source(b))).map(|b| b.id.clone()).collect();
+                    for id in new {
+                        st.enqueue("build", &id);
+                    }
+                    start_next(st);
+                }
+                st.flash(&if added.is_empty() { "Nothing new in repos/".to_string() } else { format!("Added {}", added.join(", ")) }, true);
+            }
+            ("github", url) => {
+                let url = url.trim().to_string();
+                if url.starts_with("http") || url.starts_with("git@") {
+                    st.enqueue("clone", &url);
+                    start_next(st);
+                } else {
+                    st.flash("That is not a repo link", false);
+                }
+            }
+            ("build", id) => {
+                let ups = st.updates.lock().unwrap().clone();
+                if let Some(x) = st.l.cfg.builds.iter().find(|x| x.id == id).cloned() {
+                    if x.kind == "xmem" && ups.contains_key("xmem") {
+                        st.enqueue("update", "xmem");
+                    } else if ups.contains_key(id) {
+                        st.enqueue("pull", id);
+                        st.enqueue("build", id);
+                    } else {
+                        st.enqueue("build", id);
+                    }
+                    start_next(st);
+                }
+            }
+            ("session", path) => util::open(path),
+            ("clean", "find") => find_leftovers(st),
+            ("clean", i) => {
+                if let Some(item) = i.parse::<usize>().ok().and_then(|i| st.leftovers.get(i)).cloned() {
+                    if st.playing() || st.busy() {
+                        st.flash("Wait until nothing runs", false);
+                    } else {
+                        st.leftovers.retain(|o| o.label != item.label);
+                        st.leftovers_note = format!("Removing {}…", item.label);
+                        let q = st.asyncs.clone();
+                        std::thread::spawn(move || {
+                            let r = cleanup::remove(&item).map_err(|e| e.to_string());
+                            q.lock().unwrap().push_back(Async::Removed(item.label.clone(), r));
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        refresh(&app, st);
+    });
+    cb!(on_build_select, |st, app, i: i32| {
+        st.sel = i as usize;
+        refresh_sheet(&app, st);
+    });
+    cb!(on_build_save, |st, app| {
+        let (name, source, exe) = (app.get_b_name().to_string(), app.get_b_source().to_string(), app.get_b_exe().to_string());
+        if let Some(x) = st.l.cfg.builds.get_mut(st.sel) {
+            if !name.trim().is_empty() {
+                x.name = name.trim().into();
+            }
+            if x.kind != "xmem" {
+                x.source = source.trim().into();
+            }
+            x.exe = exe.trim().into();
+        }
+        st.catalogs.clear();
+        st.l.save();
+        st.flash("Build saved", true);
+        refresh(&app, st);
+    });
+    cb!(on_build_remove, |st, app| {
+        if st.l.cfg.builds.get(st.sel).is_some_and(|x| x.kind != "xmem") && !st.busy() && !st.playing() {
+            let gone = st.l.cfg.builds.remove(st.sel);
+            let home = st.l.home.clone();
+            let src = PathBuf::from(&gone.source);
+            // a clone Laurel made (a real folder right in repos/) goes; a linked repo stays where it is
+            let cloned = src.parent() == Some(home.join("repos").as_path()) && src.symlink_metadata().is_ok_and(|m| m.is_dir());
+            if cloned {
+                let _ = std::fs::remove_dir_all(&src);
+            } else {
+                st.l.cfg.ignored.push(gone.source.clone());
+            }
+            let _ = std::fs::remove_dir_all(home.join("cache").join(&gone.id));
+            let _ = std::fs::remove_dir_all(home.join("builds").join(&gone.id));
+            if st.l.cfg.current == gone.id {
+                st.l.cfg.current = st.l.cfg.builds.first().map(|b| b.id.clone()).unwrap_or_default();
+            }
+            st.catalogs.remove(&gone.id);
+            st.sel = 0;
+            st.l.save();
+            st.flash(&format!("{} removed{}; its saves stay (Clean up lists them)", gone.name, if cloned { " and its clone deleted" } else { "" }), true);
+        }
+        refresh(&app, st);
+    });
+    cb!(on_logs_tab, |st, app, i: i32| {
+        st.log_tab = i;
+        refresh_sheet(&app, st);
+    });
+    cb!(on_open_folder, |st, app, which: SharedString| {
+        let b = st.build();
+        let p = match (which.as_str(), &b) {
+            ("saves", Some(b)) => st.l.saves(b),
+            ("logs", Some(b)) => st.l.logs(b),
+            ("repos", _) => st.l.home.join("repos"),
+            _ => st.l.home.clone(),
+        };
+        let _ = std::fs::create_dir_all(&p);
+        util::open(&p);
+        let _ = &app;
+    });
+}
+
+fn new_state() -> State {
+    let mut l = Laurel::load();
+    let first = l.cfg.builds.is_empty();
+    let _ = first;
+    firstrun::ensure(&mut l);
+    l.discover();
+    l.save();
+    // pipelines made ahead, when no warm has said so yet (counting is quick)
+    for b in l.cfg.builds.clone() {
+        if backend::meta(&l, &b)["pipelines_on_disk"].is_null() {
+            backend::count_native(&l, &b);
+        }
+    }
+    State {
+        l,
+        job: None,
+        job_started: None,
+        queue: VecDeque::new(),
+        play_after: None,
+        game: None,
+        game_state: "idle",
+        log_path: None,
+        log_pos: 0,
+        game_lines: VecDeque::new(),
+        job_lines: VecDeque::new(),
+        job_last: vec![],
+        frame: None,
+        warm_t0: None,
+        startup: false,
+        progress: None,
+        hide_at: None,
+        theme_stamp: String::new(),
+        catalogs: HashMap::new(),
+        preset_list: vec![],
+        preset_offset: 0,
+        updates: Arc::new(Mutex::new(HashMap::new())),
+        asyncs: Arc::new(Mutex::new(VecDeque::new())),
+        sources: vec![],
+        log_tab: 0,
+        sel: 0,
+        last_slow: Instant::now() - Duration::from_secs(5),
+        last_update_check: None,
+        leftovers: vec![],
+        leftovers_note: "Look for old logs, crash dumps, what removed builds left, and old setups' prefixes and folders.".into(),
+    }
+}
+
+// ------------------------------------------------------------------------ headless snapshots
+mod headless {
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType};
+    use std::rc::Rc;
+    pub struct Platform(pub Rc<MinimalSoftwareWindow>);
+    impl slint::platform::Platform for Platform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+    pub fn render(w: &MinimalSoftwareWindow, width: usize, height: usize, out: &str) {
+        let mut buf = vec![PremultipliedRgbaColor::default(); width * height];
+        slint::platform::update_timers_and_animations();
+        w.request_redraw();
+        w.draw_if_needed(|r| {
+            r.render(&mut buf, width);
+        });
+        let bytes: Vec<u8> = buf.iter().flat_map(|p| [p.red, p.green, p.blue, p.alpha]).collect();
+        image::save_buffer(out, &bytes, width as u32, height as u32, image::ExtendedColorType::Rgba8).unwrap();
+    }
+    pub fn window() -> Rc<MinimalSoftwareWindow> {
+        MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer)
+    }
+}
+
+fn main() -> Result<(), slint::PlatformError> {
+    // git never asks for a password (update checks of private remotes just fail quietly)
+    unsafe { std::env::set_var("GIT_TERMINAL_PROMPT", "0") };
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--leftovers") {
+        let st = new_state();
+        for o in cleanup::find(&st.l) {
+            println!("{:>10}  {}  — {}", util::human(o.size), o.label, o.detail);
+        }
+        return Ok(());
+    }
+    // laurel --snapshot <out.png> [panel] [search]: renders the window without a display (for tests)
+    if args.get(1).map(String::as_str) == Some("--snapshot") {
+        let (w, h) = (1100usize, 720usize);
+        let win = headless::window();
+        slint::platform::set_platform(Box::new(headless::Platform(win.clone()))).unwrap();
+        let app = App::new()?;
+        theme::apply(&app.global::<Theme>(), &theme::load());
+        let s: S = Rc::new(RefCell::new(new_state()));
+        wire(&app, &s);
+        win.set_size(slint::PhysicalSize::new(w as u32, h as u32));
+        app.set_sheet(ss(args.get(3).cloned().unwrap_or_default()));
+        app.set_search(ss(args.get(4).cloned().unwrap_or_default()));
+        refresh(&app, &mut s.borrow_mut());
+        app.show()?;
+        headless::render(&win, w, h, &args[2]);
+        println!("snapshot written: {}", args[2]);
+        // LAUREL_TEST_SCHEME=<file>: rewrite the colour scheme with it, let a tick see it, render again
+        if let Some(new) = std::env::var_os("LAUREL_TEST_SCHEME") {
+            let scheme = theme::files().into_iter().nth(1).expect("a colour scheme");
+            std::fs::copy(new, &scheme).unwrap();
+            {
+                let mut st = s.borrow_mut();
+                st.theme_stamp = String::from("old");
+                st.last_slow = Instant::now() - Duration::from_secs(5);
+                st.l.cfg.auto_update = false;
+                tick(&app, &mut st);
+            }
+            let second = args[2].replace(".png", "-after.png");
+            headless::render(&win, w, h, &second);
+            println!("snapshot written: {second}");
+        }
+        return Ok(());
+    }
+    let app = App::new()?;
+    // the Wayland app id (Hyprland's class, matching laurel.desktop): needs Slint running, and is
+    // read when the window is made at show()
+    if let Err(e) = slint::set_xdg_app_id("laurel") {
+        eprintln!("app id not set: {e}");
+    }
+    theme::apply(&app.global::<Theme>(), &theme::load());
+    let s: S = Rc::new(RefCell::new(new_state()));
+    wire(&app, &s);
+    refresh(&app, &mut s.borrow_mut());
+    let timer = slint::Timer::default();
+    {
+        let s = s.clone();
+        let w = app.as_weak();
+        timer.start(slint::TimerMode::Repeated, Duration::from_millis(200), move || {
+            if let Some(app) = w.upgrade() {
+                tick(&app, &mut s.borrow_mut());
+            }
+        });
+    }
+    let _ = Model::row_count(&app.get_launch());
+    app.run()
+}

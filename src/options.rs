@@ -1,0 +1,153 @@
+//! Every option Laurel shows, and the one place it lives: the main screen's Launch grid or one group
+//! of the Settings panel. Nothing is shown twice.
+use crate::model::Build;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Target {
+    Var(&'static str),
+    Console,
+    Display,
+    GsSize,
+    GsRefresh,
+    Hud,
+    Mute,
+    Fg,
+}
+
+#[derive(Clone, Copy)]
+pub enum Kind {
+    /// value when on / when off (None: leave unset), and whether unset means on
+    Toggle(Option<&'static str>, Option<&'static str>),
+    Choice(&'static [(&'static str, Option<&'static str>)]),
+}
+
+pub struct Def {
+    pub place: &'static str,
+    pub id: &'static str,
+    pub label: &'static str,
+    pub note: &'static str,
+    pub target: Target,
+    pub kind: Kind,
+}
+
+pub const MAIN: &str = "main";
+const SIZES: &[(&str, Option<&str>)] = &[("1280x720", Some("1280x720")), ("1664x936", Some("1664x936")), ("1920x1080", Some("1920x1080")), ("2560x1440", Some("2560x1440")), ("3840x2160", Some("3840x2160"))];
+pub const FSR: &[(&str, Option<&str>)] = &[("Off", None), ("FSR 4 Quality", Some("quality")), ("FSR 4 Balanced", Some("balanced")), ("FSR 4 Performance", Some("performance"))];
+pub const FG: &[(&str, Option<&str>)] = &[("Off", Some("1")), ("2×", Some("2")), ("3×", Some("3")), ("4×", Some("4"))];
+
+pub const DEFS: &[Def] = &[
+    // ------------------------------------------------------------------- the main screen
+    Def { place: MAIN, id: "console", label: "Console", note: "", target: Target::Console, kind: Kind::Choice(&[("Series X", Some("series-x")), ("Series S", Some("series-s"))]) },
+    Def { place: MAIN, id: "display", label: "Display", note: "", target: Target::Display, kind: Kind::Choice(&[("Gamescope", Some("gamescope")), ("Borderless", Some("borderless")), ("Window", Some("window"))]) },
+    Def { place: MAIN, id: "VICTORY_OUTPUT", label: "Resolution", note: "", target: Target::Var("VICTORY_OUTPUT"),
+          kind: Kind::Choice(&[("Default", None), ("1280x720", Some("1280x720")), ("1664x936", Some("1664x936")), ("1920x1080", Some("1920x1080")), ("2560x1440", Some("2560x1440")), ("3840x2160", Some("3840x2160")), ("Native", Some("native"))]) },
+    Def { place: MAIN, id: "VICTORY_FRAME_INTERVAL_MS", label: "Frame cap", note: "", target: Target::Var("VICTORY_FRAME_INTERVAL_MS"),
+          kind: Kind::Choice(&[("~100 fps", None), ("60 fps", Some("16.667")), ("40 fps", Some("25")), ("30 fps", Some("33.333")), ("Game's own", Some("title")), ("Unlocked", Some("0"))]) },
+    Def { place: MAIN, id: "VICTORY_FSR_4K", label: "Upscaling", note: "", target: Target::Var("VICTORY_FSR_4K"), kind: Kind::Choice(FSR) },
+    Def { place: MAIN, id: "fg", label: "Frame generation", note: "", target: Target::Fg, kind: Kind::Choice(FG) },
+    Def { place: MAIN, id: "VICTORY_BVH_BUILDER", label: "Ray tracing", note: "", target: Target::Var("VICTORY_BVH_BUILDER"), kind: Kind::Toggle(Some("1"), Some("0")) },
+    Def { place: MAIN, id: "hud", label: "MangoHud overlay", note: "", target: Target::Hud, kind: Kind::Toggle(None, None) },
+    Def { place: MAIN, id: "VICTORY_PANEL", label: "Stats panel", note: "", target: Target::Var("VICTORY_PANEL"), kind: Kind::Toggle(Some("1"), Some("0")) },
+    Def { place: MAIN, id: "VICTORY_START_WARM", label: "Make pipelines first", note: "", target: Target::Var("VICTORY_START_WARM"), kind: Kind::Toggle(None, Some("0")) },
+    Def { place: MAIN, id: "VICTORY_PIPELINE_BOOK", label: "Record pipelines", note: "", target: Target::Var("VICTORY_PIPELINE_BOOK"), kind: Kind::Toggle(Some("1"), None) },
+    // ------------------------------------------------------------------- the Settings panel
+    Def { place: "DISPLAY", id: "gs_size", label: "Gamescope size", note: "Its output and the game window inside it.", target: Target::GsSize, kind: Kind::Choice(SIZES) },
+    Def { place: "DISPLAY", id: "gs_refresh", label: "Gamescope refresh", note: "", target: Target::GsRefresh,
+          kind: Kind::Choice(&[("60 Hz", Some("60")), ("120 Hz", Some("120")), ("144 Hz", Some("144")), ("165 Hz", Some("165")), ("240 Hz", Some("240"))]) },
+    Def { place: "PICTURE", id: "VICTORY_RENDER_SCALE", label: "Render scale", note: "The game's own upscaler: lower is faster and softer.", target: Target::Var("VICTORY_RENDER_SCALE"),
+          kind: Kind::Choice(&[("Default", None), ("100%", Some("1.0")), ("85%", Some("0.85")), ("75%", Some("0.75")), ("67%", Some("0.667")), ("50%", Some("0.5"))]) },
+    Def { place: "PICTURE", id: "VICTORY_AMBIENT", label: "Ambient light", note: "Extra light for rooms lit only indirectly.", target: Target::Var("VICTORY_AMBIENT"),
+          kind: Kind::Choice(&[("Default", None), ("Off", Some("0")), ("Low", Some("0.5")), ("High", Some("1.0"))]) },
+    Def { place: "PICTURE", id: "VICTORY_BVH_HARDWARE", label: "Hardware ray tests", note: "The card's own ray/box instruction.", target: Target::Var("VICTORY_BVH_HARDWARE"), kind: Kind::Toggle(None, Some("0")) },
+    Def { place: "PICTURE", id: "VICTORY_TITLE_FPS", label: "Game's target frame rate", note: "What its logic aims for; Frame cap is the cap.", target: Target::Var("VICTORY_TITLE_FPS"),
+          kind: Kind::Choice(&[("Match the cap", None), ("30", Some("30")), ("60", Some("60")), ("Its own", Some("off"))]) },
+    Def { place: "PERFORMANCE", id: "VICTORY_PAGES", label: "Move memory between RAM and card", note: "Off ended the stalls while driving.", target: Target::Var("VICTORY_PAGES"), kind: Kind::Toggle(None, Some("0")) },
+    Def { place: "PERFORMANCE", id: "VICTORY_TEXTURE_ROOM_PERCENT", label: "Texture budget", note: "", target: Target::Var("VICTORY_TEXTURE_ROOM_PERCENT"),
+          kind: Kind::Choice(&[("Default", None), ("70% of VRAM", Some("70")), ("80% of VRAM", Some("80")), ("90% of VRAM", Some("90"))]) },
+    Def { place: "PERFORMANCE", id: "VICTORY_THIN", label: "Threaded command lists", note: "", target: Target::Var("VICTORY_THIN"), kind: Kind::Toggle(Some("1"), None) },
+    Def { place: "PERFORMANCE", id: "VICTORY_EFFICIENCY_MODE", label: "Efficiency mode in background", note: "", target: Target::Var("VICTORY_EFFICIENCY_MODE"), kind: Kind::Toggle(Some("1"), None) },
+    Def { place: "SOUND", id: "mute", label: "Mute", note: "The game's sound goes to a muted output.", target: Target::Mute, kind: Kind::Toggle(None, None) },
+    Def { place: "CONTROLS", id: "VICTORY_KBM_PC", label: "PC keyboard & mouse", note: "", target: Target::Var("VICTORY_KBM_PC"), kind: Kind::Toggle(Some("1"), None) },
+    Def { place: "CONTROLS", id: "VICTORY_MOUSE_SENS", label: "Mouse sensitivity", note: "", target: Target::Var("VICTORY_MOUSE_SENS"),
+          kind: Kind::Choice(&[("0.5", Some("0.5")), ("0.75", Some("0.75")), ("1.0", None), ("1.25", Some("1.25")), ("1.5", Some("1.5")), ("2.0", Some("2.0"))]) },
+    Def { place: "CONTROLS", id: "VICTORY_MOUSE_INVERT_Y", label: "Invert mouse Y", note: "", target: Target::Var("VICTORY_MOUSE_INVERT_Y"), kind: Kind::Toggle(Some("1"), None) },
+    Def { place: "COMPATIBILITY", id: "VICTORY_NATIVE_COMPUTE", label: "Native compute pipelines", note: "Console-native compute programs; off looked better here.", target: Target::Var("VICTORY_NATIVE_COMPUTE"), kind: Kind::Toggle(Some("1"), None) },
+    Def { place: "COMPATIBILITY", id: "VICTORY_NATIVE_COMPUTE_ONLY", label: "Native compute: which", note: "", target: Target::Var("VICTORY_NATIVE_COMPUTE_ONLY"),
+          kind: Kind::Choice(&[("Tested list", None), ("All of them", Some("all"))]) },
+    Def { place: "COMPATIBILITY", id: "VICTORY_NATIVE_GRAPHICS", label: "Native graphics pipelines", note: "Untested in xmem.", target: Target::Var("VICTORY_NATIVE_GRAPHICS"), kind: Kind::Toggle(Some("1"), None) },
+    Def { place: "DIAGNOSTICS", id: "VICTORY_D3D12_DRED", label: "Device-lost data (DRED)", note: "", target: Target::Var("VICTORY_D3D12_DRED"),
+          kind: Kind::Choice(&[("Off", None), ("Light", Some("light")), ("Full", Some("1"))]) },
+    Def { place: "DIAGNOSTICS", id: "VICTORY_LOG", label: "Log level", note: "", target: Target::Var("VICTORY_LOG"),
+          kind: Kind::Choice(&[("Default", None), ("Warnings", Some("warn")), ("Info", Some("info")), ("Debug", Some("debug"))]) },
+];
+
+pub const GROUPS: &[&str] = &["DISPLAY", "PICTURE", "PERFORMANCE", "SOUND", "CONTROLS", "COMPATIBILITY", "DIAGNOSTICS"];
+
+pub fn def(id: &str) -> Option<&'static Def> {
+    DEFS.iter().find(|d| d.id == id)
+}
+
+/// What run.sh (every build's launcher) sets when a switch is left alone.
+pub fn runtime_default(b: &Build, var: &str) -> Option<&'static str> {
+    match var {
+        "VICTORY_BVH_BUILDER" => Some("1"),
+        "VICTORY_PANEL" if b.kind == "xmem" => Some("1"),
+        _ => None,
+    }
+}
+
+/// The value an option has on a build (None: not set).
+pub fn current(b: &Build, t: Target) -> Option<String> {
+    match t {
+        Target::Var(v) => b.values.get(v).cloned(),
+        Target::Console => Some(b.console.clone()),
+        Target::Display => Some(b.display.clone()),
+        Target::GsSize => Some(b.gs_size.clone()),
+        Target::GsRefresh => Some(b.gs_refresh.to_string()),
+        Target::Hud => Some(if b.hud { "1".into() } else { "0".into() }),
+        Target::Mute => Some(if b.mute { "1".into() } else { "0".into() }),
+        Target::Fg => Some(b.fg.to_string()),
+    }
+}
+
+pub fn set(b: &mut Build, t: Target, v: Option<&str>) {
+    match t {
+        Target::Var(name) => match v {
+            Some(v) if !v.is_empty() => {
+                b.values.insert(name.into(), v.into());
+            }
+            _ => {
+                b.values.remove(name);
+            }
+        },
+        Target::Console => b.console = v.unwrap_or("series-x").into(),
+        Target::Display => b.display = v.unwrap_or("gamescope").into(),
+        Target::GsSize => b.gs_size = v.unwrap_or("2560x1440").into(),
+        Target::GsRefresh => b.gs_refresh = v.and_then(|x| x.parse().ok()).unwrap_or(240),
+        Target::Hud => b.hud = v == Some("1"),
+        Target::Mute => b.mute = v == Some("1"),
+        Target::Fg => b.fg = v.and_then(|x| x.parse().ok()).unwrap_or(1),
+    }
+}
+
+pub fn is_on(b: &Build, d: &Def) -> bool {
+    let Kind::Toggle(on, _) = d.kind else { return false };
+    match d.target {
+        Target::Hud => b.hud,
+        Target::Mute => b.mute,
+        Target::Var(v) => match b.values.get(v) {
+            Some(cur) => Some(cur.as_str()) == on || (on.is_none() && !matches!(d.kind, Kind::Toggle(_, Some(off)) if off == cur)),
+            None => on.is_none() || runtime_default(b, v) == on,
+        },
+        _ => false,
+    }
+}
+
+/// Whether a build's code reads a switch (all of them, when nothing is known of the build).
+pub fn readable(d: &Def, catalog: &BTreeMap<String, (String, String)>) -> bool {
+    match d.target {
+        Target::Var(v) => catalog.is_empty() || catalog.contains_key(v),
+        _ => true,
+    }
+}

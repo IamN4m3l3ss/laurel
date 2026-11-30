@@ -1,0 +1,240 @@
+// Laurel's own controls: every colour is a Theme property, so all of them recolour live.
+import { Theme } from "theme.slint";
+
+export component Icon inherits Image {
+    in property <color> tint: Theme.text;
+    colorize: tint;
+    width: 16px; height: 16px;
+    image-fit: contain;
+}
+
+export component Btn inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <bool> primary: false;
+    in property <bool> ghost: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <length> font-size: Theme.normal;
+    callback clicked();
+    height: 30px;
+    min-width: lay.preferred-width;
+    border-radius: 8px;
+    background: !enabled ? (ghost ? transparent : Theme.card) :
+        primary ? (ta.has-hover ? Theme.accent.mix(Theme.text, 0.85) : Theme.accent) :
+        ghost ? (ta.has-hover ? Theme.card-hi : transparent) :
+        (ta.has-hover ? Theme.card-hi.mix(Theme.text, 0.93) : Theme.card-hi);
+    border-width: (primary || ghost) ? 0px : 1px;
+    border-color: Theme.border;
+    lay := HorizontalLayout {
+        padding-left: 12px; padding-right: 12px; spacing: 6px;
+        alignment: center;
+        if has-icon: Icon { source: icon; y: (parent.height - self.height) / 2; tint: lbl.color; }
+        lbl := Text {
+            text: root.text;
+            vertical-alignment: center;
+            font-size: root.font-size;
+            font-weight: 600;
+            color: !enabled ? Theme.muted : primary ? Theme.on-accent : danger ? Theme.warn : ghost ? Theme.muted.mix(Theme.text, 0.4) : Theme.text;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component IconBtn inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+    height: 32px;
+    min-width: row.preferred-width;
+    border-radius: 8px;
+    background: active ? Theme.accent-soft : ta.has-hover ? Theme.card-hi : transparent;
+    row := HorizontalLayout {
+        padding-left: 9px; padding-right: 10px; spacing: 6px;
+        Icon { source: icon; y: (parent.height - self.height) / 2; tint: active || ta.has-hover ? Theme.text : Theme.muted; }
+        if label != "": Text { text: label; vertical-alignment: center; font-size: Theme.normal; color: active || ta.has-hover ? Theme.text : Theme.muted; font-weight: 600; }
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+export component Toggle inherits Rectangle {
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+    width: 40px; height: 22px;
+    border-radius: 11px;
+    opacity: enabled ? 1 : 0.4;
+    background: checked ? Theme.accent : Theme.card-hi.mix(Theme.text, 0.85);
+    animate background { duration: 120ms; }
+    knob := Rectangle {
+        width: 16px; height: 16px; border-radius: 8px; y: 3px;
+        x: root.checked ? parent.width - self.width - 3px : 3px;
+        animate x { duration: 120ms; easing: ease-out; }
+        background: root.checked ? Theme.on-accent : Theme.text;
+    }
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.checked = !root.checked; root.toggled(root.checked); }
+    }
+}
+
+// A dropdown: the current choice; a click opens the list under it.
+export component Select inherits Rectangle {
+    in property <[string]> choices;
+    in-out property <int> index;
+    in property <bool> enabled: true;
+    in property <length> list-width: root.width;
+    callback chosen(int);
+    height: 30px;
+    min-width: 120px;
+    border-radius: 8px;
+    background: ta.has-hover && enabled ? Theme.card-hi.mix(Theme.text, 0.93) : Theme.base;
+    border-width: 1px;
+    border-color: popup-open ? Theme.accent : Theme.border;
+    opacity: enabled ? 1 : 0.5;
+    property <bool> popup-open: false;
+    HorizontalLayout {
+        padding-left: 10px; padding-right: 6px; spacing: 4px;
+        Text {
+            text: root.index >= 0 && root.index < root.choices.length ? root.choices[root.index] : "";
+            vertical-alignment: center; overflow: elide; font-size: Theme.normal; color: Theme.text;
+            horizontal-stretch: 1;
+        }
+        Icon { source: @image-url("icons/chevron.svg"); tint: Theme.muted; y: (parent.height - self.height) / 2; }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { popup.show(); }
+    }
+    popup := PopupWindow {
+        x: 0; y: root.height + 2px;
+        width: root.list-width;
+        Rectangle {
+            background: Theme.base; border-radius: 8px; border-width: 1px; border-color: Theme.border;
+            drop-shadow-blur: 12px; drop-shadow-color: #0008;
+            VerticalLayout {
+                padding: 4px;
+                for c[i] in root.choices: Rectangle {
+                    height: 28px; border-radius: 6px;
+                    background: ita.has-hover ? Theme.accent-soft : transparent;
+                    HorizontalLayout {
+                        padding-left: 8px; padding-right: 8px;
+                        Text {
+                            text: c; vertical-alignment: center; font-size: Theme.normal;
+                            color: i == root.index ? Theme.accent : Theme.text;
+                            font-weight: i == root.index ? 700 : 400;
+                        }
+                    }
+                    ita := TouchArea { mouse-cursor: pointer; clicked => { root.index = i; root.chosen(i); } }
+                }
+            }
+        }
+    }
+}
+
+export component Field inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    callback edited(string);   // on every change
+    callback accepted(string); // Enter or leaving the field
+    height: 30px;
+    min-width: 120px;
+    border-radius: 8px;
+    background: Theme.base;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border;
+    opacity: enabled ? 1 : 0.5;
+    HorizontalLayout {
+        padding-left: 9px; padding-right: 9px; spacing: 6px;
+        if has-icon: Icon { source: icon; tint: Theme.muted; y: (parent.height - self.height) / 2; }
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+            input := TextInput {
+                width: parent.width;
+                height: parent.height;
+                vertical-alignment: center;
+                text <=> root.text;
+                enabled: root.enabled;
+                color: Theme.text;
+                font-size: Theme.normal;
+                selection-background-color: Theme.accent-soft;
+                single-line: true;
+                edited => { root.edited(self.text); }
+                accepted => { root.accepted(self.text); }
+                changed has-focus => { if !self.has-focus { root.accepted(self.text); } }
+            }
+            if root.text == "" && !input.has-focus: Text {
+                text: root.placeholder; color: Theme.muted; font-size: Theme.normal;
+                vertical-alignment: center; height: parent.height; overflow: elide; width: parent.width;
+            }
+        }
+    }
+}
+
+export component Chip inherits Rectangle {
+    in property <string> text;
+    in property <string> state; // "", good, warn, busy
+    property <color> tone: state == "good" ? Theme.good : state == "warn" ? Theme.warn : state == "busy" ? Theme.accent : Theme.muted;
+    height: 22px;
+    min-width: t.preferred-width + 20px;
+    border-radius: 11px;
+    background: state == "" ? Theme.card-hi : tone.with-alpha(0.2);
+    t := Text { text: root.text; color: root.state == "" ? Theme.text : root.tone; font-size: Theme.small; font-weight: 700; }
+}
+
+export component Bar inherits Rectangle {
+    in property <float> value;   // 0..1, or < 0 for "busy"
+    height: 6px;
+    border-radius: 3px;
+    background: Theme.card-hi.mix(Theme.text, 0.9);
+    clip: true;
+    property <float> phase: 0;
+    if root.value >= 0: Rectangle {
+        x: 0; height: parent.height; border-radius: 3px;
+        width: parent.width * clamp(root.value, 0, 1);
+        background: Theme.accent;
+        animate width { duration: 200ms; }
+    }
+    if root.value < 0: Rectangle {
+        height: parent.height; border-radius: 3px; background: Theme.accent;
+        width: parent.width * 0.3;
+        x: (parent.width * 1.3) * mod(animation-tick() / 1400ms, 1) - parent.width * 0.3;
+    }
+}
+
+export component Card inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    background: Theme.card;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.border;
+}
+
+// A label (and a line under it) on the left, a control on the right: one setting.
+export component Row inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> note;
+    in property <bool> dim: false;
+    spacing: 10px;
+    min-height: 34px;
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Text { text: root.label; color: root.dim ? Theme.muted : Theme.text; font-size: Theme.normal; overflow: elide; min-width: 0px; }
+        if root.note != "": Text { text: root.note; color: Theme.muted; font-size: Theme.small; wrap: char-wrap; min-width: 0px; }
+    }
+    @children
+}

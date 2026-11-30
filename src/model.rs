@@ -1,0 +1,335 @@
+//! The Laurel folder, its config (laurel.json), builds, and finding repos.
+//!
+//! Laurel/
+//!   laurel.json      builds and settings
+//!   xmem             the runtime: a git checkout of xmem (or a link to one)
+//!   repos/           repos to build, or folders of them: each is a build
+//!   patches/xmem/    our changes, applied to xmem after every update
+//!   saves/<build>/   each build's VICTORY_DATA_DIR (the game's saves and settings)
+//!   backups/<build>/ zips of saves
+//!   presets/         presets, one file each
+//!   (caches: every build shares the runtime's local/cache)
+//!   builds/<build>/  logs, sessions, what Laurel knows of the build
+use crate::util::{self, read};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const XMEM_URL: &str = "https://github.com/lobomfz/VIctory-xmem";
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Build {
+    pub id: String,
+    pub name: String,
+    /// "xmem": the runtime's own build; "repo": another repo's, run on the runtime.
+    pub kind: String,
+    pub source: String,
+    pub exe: String,
+    pub console: String,
+    pub display: String,
+    pub gs_size: String,
+    pub gs_refresh: u32,
+    pub hud: bool,
+    pub mute: bool,
+    pub fg: u32,
+    pub values: BTreeMap<String, String>,
+    pub extra: String,
+    pub preset: String,
+    pub preset_sig: String,
+}
+
+impl Default for Build {
+    fn default() -> Self {
+        Build {
+            id: String::new(),
+            name: String::new(),
+            kind: "repo".into(),
+            source: String::new(),
+            exe: String::new(),
+            console: "series-x".into(),
+            display: "gamescope".into(),
+            gs_size: "2560x1440".into(),
+            gs_refresh: 240,
+            hud: true,
+            mute: false,
+            fg: 1,
+            values: BTreeMap::new(),
+            extra: String::new(),
+            preset: String::new(),
+            preset_sig: String::new(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Config {
+    pub version: u32,
+    pub current: String,
+    pub game_dir: String,
+    pub xmem_dir: String,
+    pub auto_update: bool,
+    pub auto_build: bool,
+    pub builds: Vec<Build>,
+    /// Repos removed from the list: not picked up again from repos/.
+    pub ignored: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { version: 1, current: String::new(), game_dir: String::new(), xmem_dir: String::new(), auto_update: true, auto_build: true, builds: vec![], ignored: vec![] }
+    }
+}
+
+pub struct Laurel {
+    pub home: PathBuf,
+    pub cfg: Config,
+}
+
+impl Laurel {
+    pub fn load() -> Laurel {
+        let home = util::laurel_home();
+        for d in ["repos", "saves", "backups", "presets", "cache", "builds", "patches/xmem"] {
+            let _ = std::fs::create_dir_all(home.join(d));
+        }
+        let cfg: Config = serde_json::from_str(&read(home.join("laurel.json"))).unwrap_or_default();
+        Laurel { home, cfg }
+    }
+
+    pub fn save(&self) {
+        let tmp = self.home.join("laurel.json.tmp");
+        if let Ok(text) = serde_json::to_string_pretty(&self.cfg) {
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, self.home.join("laurel.json"));
+            }
+        }
+    }
+
+    pub fn xmem(&self) -> PathBuf {
+        if !self.cfg.xmem_dir.is_empty() { PathBuf::from(&self.cfg.xmem_dir) } else { self.home.join("xmem") }
+    }
+
+    pub fn game(&self) -> PathBuf {
+        PathBuf::from(&self.cfg.game_dir)
+    }
+
+    pub fn current(&self) -> Option<&Build> {
+        self.cfg.builds.iter().find(|b| b.id == self.cfg.current).or(self.cfg.builds.first())
+    }
+
+    pub fn current_mut(&mut self) -> Option<&mut Build> {
+        let id = self.current()?.id.clone();
+        self.cfg.builds.iter_mut().find(|b| b.id == id)
+    }
+
+    pub fn state_dir(&self, b: &Build) -> PathBuf {
+        self.home.join("builds").join(&b.id)
+    }
+    pub fn logs(&self, b: &Build) -> PathBuf {
+        self.state_dir(b).join("logs")
+    }
+    pub fn saves(&self, b: &Build) -> PathBuf {
+        self.home.join("saves").join(&b.id)
+    }
+    pub fn backups(&self, b: &Build) -> PathBuf {
+        self.home.join("backups").join(&b.id)
+    }
+    /// One cache for every build: translations are keyed by the translator's own build and made
+    /// pipelines by its fingerprint, so builds share what they can and keep apart what they cannot.
+    pub fn cache(&self, _b: &Build) -> PathBuf {
+        self.xmem().join("local/cache")
+    }
+
+    pub fn source(&self, b: &Build) -> PathBuf {
+        if b.kind == "xmem" { self.xmem() } else { PathBuf::from(&b.source) }
+    }
+
+    /// The build's victory.exe (or its fork's name for it).
+    pub fn exe(&self, b: &Build) -> PathBuf {
+        if !b.exe.is_empty() {
+            return PathBuf::from(&b.exe);
+        }
+        let src = self.source(b);
+        let bin = bin_name(&src);
+        let profiles = if b.kind == "xmem" { vec!["release", "diag"] } else if has_diag(&src) { vec!["diag", "release"] } else { vec!["release", "diag"] };
+        for p in &profiles {
+            let f = src.join("target/x86_64-pc-windows-msvc").join(p).join(format!("{bin}.exe"));
+            if f.exists() {
+                return f;
+            }
+        }
+        src.join("target/x86_64-pc-windows-msvc").join(profiles[0]).join(format!("{bin}.exe"))
+    }
+
+    pub fn unique_id(&self, name: &str) -> String {
+        let base = util::slug(name);
+        let mut id = base.clone();
+        let mut n = 2;
+        while self.cfg.builds.iter().any(|b| b.id == id) {
+            id = format!("{base}-{n}");
+            n += 1;
+        }
+        id
+    }
+
+    /// Repos in repos/ (a repo, or a folder of them) that are not builds yet. Returns what was added.
+    pub fn discover(&mut self) -> Vec<String> {
+        let mut found: Vec<PathBuf> = vec![];
+        let Ok(rd) = std::fs::read_dir(self.home.join("repos")) else { return vec![] };
+        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        dirs.sort();
+        for d in dirs {
+            if is_repo(&d) {
+                found.push(d);
+            } else if let Ok(sub) = std::fs::read_dir(&d) {
+                let mut subs: Vec<PathBuf> = sub.flatten().map(|e| e.path()).filter(|p| is_repo(p)).collect();
+                subs.sort();
+                found.extend(subs);
+            }
+        }
+        let xmem = std::fs::canonicalize(self.xmem()).ok();
+        let mut added = vec![];
+        for d in found {
+            let real = std::fs::canonicalize(&d).ok();
+            if real.is_some() && real == xmem {
+                continue;
+            }
+            let known = self.cfg.builds.iter().any(|b| {
+                b.kind == "repo" && (std::fs::canonicalize(&b.source).ok() == real || Path::new(&b.source) == d.as_path())
+            });
+            if known || self.cfg.ignored.iter().any(|i| Path::new(i) == d.as_path() || std::fs::canonicalize(i).ok() == real) {
+                continue;
+            }
+            let name = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let id = self.unique_id(&name);
+            self.cfg.builds.push(Build { id, name: name.clone(), kind: "repo".into(), source: d.display().to_string(), ..Default::default() });
+            added.push(name);
+        }
+        if self.cfg.current.is_empty() {
+            if let Some(b) = self.cfg.builds.first() {
+                self.cfg.current = b.id.clone();
+            }
+        }
+        added
+    }
+}
+
+/// A repo Laurel can build: a Rust workspace with apps/victory (or a .victory-root marker).
+pub fn is_repo(d: &Path) -> bool {
+    d.join("Cargo.toml").exists() && (d.join("apps/victory/Cargo.toml").exists() || d.join(".victory-root").exists())
+}
+
+/// The name of the app's binary: [[bin]] name in apps/victory/Cargo.toml, else the package name.
+pub fn bin_name(src: &Path) -> String {
+    let text = read(src.join("apps/victory/Cargo.toml"));
+    if let Some(i) = text.find("[[bin]]") {
+        if let Some(c) = regex::Regex::new(r#"name\s*=\s*"([^"]+)""#).unwrap().captures(&text[i..]) {
+            return c[1].to_string();
+        }
+    }
+    "victory".into()
+}
+
+pub fn has_diag(src: &Path) -> bool {
+    read(src.join("Cargo.toml")).contains("[profile.diag]")
+}
+
+pub fn is_nvidia(src: &Path) -> bool {
+    bin_name(src).to_lowercase().contains("nvidia") || src.to_string_lossy().to_lowercase().contains("nvidia")
+}
+
+/// (display name, executable, title id) from a dump's MicrosoftGame.Config.
+pub fn game_info(game: &Path) -> (String, String, String) {
+    let text = read(game.join("MicrosoftGame.Config"));
+    let cap = |re: &str| regex::Regex::new(re).unwrap().captures(&text).map(|c| c[1].to_string());
+    let name = cap(r#"<ShellVisuals[^>]*DefaultDisplayName="([^"]+)""#)
+        .or_else(|| cap(r#"DisplayName="([^"]+)""#))
+        .unwrap_or_else(|| game.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+    let exe = cap(r#"<Executable Name="([^"]+)""#).unwrap_or_else(|| "game.exe".into());
+    let tid = cap(r"<TitleId>([0-9A-Fa-f]+)</TitleId>").map(|t| t.to_uppercase()).unwrap_or_else(|| "7952987A".into());
+    (name, exe, tid)
+}
+
+// ------------------------------------------------------------------------ switches from source
+/// Every VICTORY_* switch a repo's code reads, with the comment above where it is read and its default.
+pub fn scan_catalog(src: &Path, cache: &Path) -> BTreeMap<String, (String, String)> {
+    let mut files = vec![];
+    fn walk(p: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(p) else { return };
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|n| n != "target") {
+                    walk(&path, out);
+                }
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    for d in ["crates", "apps"] {
+        walk(&src.join(d), &mut files);
+    }
+    let stamp = files.iter().map(|f| util::mtime(f)).fold(0.0, f64::max);
+    #[derive(Serialize, Deserialize)]
+    struct Cached {
+        stamp: f64,
+        vars: BTreeMap<String, (String, String)>,
+    }
+    if let Ok(c) = serde_json::from_str::<Cached>(&read(cache)) {
+        if c.stamp == stamp {
+            return c.vars;
+        }
+    }
+    let var_re = regex::Regex::new(r#"var(?:_os)?\(\s*"(VICTORY_[A-Z0-9_]+)"\s*\)(?:[^;\n]{0,120}?unwrap_or(?:_else)?\(\s*(?:\|_\|\s*)?"([^"]*)")?"#).unwrap();
+    let mention_re = regex::Regex::new(r"`?(VICTORY_[A-Z0-9_]+)").unwrap();
+    let mut found: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut mentions: BTreeMap<String, String> = BTreeMap::new();
+    for f in files {
+        let text = read(&f);
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            for c in var_re.captures_iter(line) {
+                let name = c[1].to_string();
+                let default = c.get(2).map(|m| m.as_str().to_string()).unwrap_or_default();
+                let mut doc: Vec<String> = vec![];
+                let mut j = i as isize - 1;
+                while j >= 0 && (i as isize - j) <= 14 {
+                    let s = lines[j as usize].trim();
+                    if s.starts_with("//") {
+                        doc.insert(0, s.trim_start_matches(['/', '!', ' ']).trim().to_string());
+                    } else if !s.is_empty() && !["#[", "let ", "static ", "fn ", "pub ", "const ", "*", "}", "{", ".", "|"].iter().any(|p| s.starts_with(p)) {
+                        break;
+                    }
+                    j -= 1;
+                }
+                let doc = doc.join(" ");
+                let e = found.entry(name).or_default();
+                if doc.len() > e.0.len() {
+                    e.0 = doc;
+                }
+                if e.1.is_empty() {
+                    e.1 = default;
+                }
+            }
+            if line.trim_start().starts_with("//") && line.contains("VICTORY_") {
+                for m in mention_re.captures_iter(line) {
+                    mentions.entry(m[1].to_string()).or_insert_with(|| line.trim().trim_start_matches(['/', '!', ' ']).to_string());
+                }
+            }
+        }
+    }
+    for (k, v) in found.iter_mut() {
+        if v.0.is_empty() {
+            if let Some(m) = mentions.get(k) {
+                v.0 = m.clone();
+            }
+        }
+    }
+    if let Some(dir) = cache.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(cache, serde_json::to_string(&Cached { stamp, vars: found.clone() }).unwrap_or_default());
+    found
+}

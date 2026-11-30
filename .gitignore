@@ -1,0 +1,5 @@
+/target/
+/packaging/.tools/
+/packaging/AppDir/
+/packaging/laurel.desktop
+*.AppImage

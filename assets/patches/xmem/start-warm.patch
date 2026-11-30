@@ -1,0 +1,13 @@
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -68,7 +68,9 @@
+ 
+     let images = cfg.cache_subdir("images")?;
+     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+-    if execute {
++    // VICTORY_START_WARM=0: no pipelines are made before the window opens; each is made when the
++    // title first draws with it (a quick start for trying a build, at the price of stutter).
++    if execute && std::env::var_os("VICTORY_START_WARM").is_none_or(|v| v != "0") {
+         victory_hle::known_pipelines::prepare_start()?;
+     }
+     let image = if let Some(preset) = fsr {

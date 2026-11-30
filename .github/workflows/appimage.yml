@@ -1,0 +1,31 @@
+name: AppImage
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  appimage:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev libfuse2 file
+      - name: Build the AppImage
+        run: packaging/appimage.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Laurel-AppImage
+          path: "*.AppImage"
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: "*.AppImage"

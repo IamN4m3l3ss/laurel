@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Prints one field of the game's latest per-second frame line, for MangoHud `exec=`.
+# Usage: hud-stats.sh <frame|load|draws|pipelines> [logs folder holding latest.txt; default: ./logs]
+HERE="$(cd "$(dirname "$0")" && pwd)"
+LOG="$(cat "${2:-$HERE/logs}/latest.txt" 2>/dev/null)"
+[ -f "$LOG" ] || { echo "-"; exit 0; }
+line="$(tail -c 200000 "$LOG" | sed 's/\x1b\[[0-9;]*m//g' | grep -aE ' fps, | frame fps=' | tail -1)"
+[ -n "$line" ] || { echo "starting"; exit 0; }
+num() { grep -oE "$1" <<<"$line" | head -1 | grep -oE '[0-9]+(\.[0-9]+)?' | head -1; }
+kv() { grep -oE "(^| )$1=[0-9.]+" <<<"$line" | head -1 | cut -d= -f2; }
+# xmem's frame line is key=value (tracing fields): "frame fps=.. frame_ms=.. preparing_ms=.. ..."
+if grep -q ' frame fps=' <<<"$line"; then
+  case "${1:-frame}" in
+    frame)     echo "$(kv fps) fps  $(kv frame_ms) ms" ;;
+    load)      echo "cpu prep $(kv preparing_ms) ms  gpu $(kv gpu_wait_ms) ms  copy $(kv copy_ms) ms" ;;
+    draws)     echo "$(kv draws) draws  $(kv dropped) dropped" ;;
+    pipelines) echo "textures $(kv texture_ms) ms  $(kv texture_mb) MB" ;;
+  esac
+  exit 0
+fi
+case "${1:-frame}" in
+  frame)     echo "$(num '[0-9.]+ fps,') fps  $(num '[0-9.]+ ms/frame') ms" ;;
+  load)      echo "cpu prep $(num '\([0-9.]+ preparing') ms  gpu $(num '[0-9.]+ on the GPU') ms  back $(num '[0-9.]+ copying back') ms" ;;
+  draws)     echo "$(num '[0-9]+ draws/frame') draws  $(num 'dropped [0-9]+') dropped" ;;
+  pipelines) echo "textures $(num 'textures [0-9.]+ ms') ms  copies $(num 'copies [0-9.]+ ms') ms" ;;
+esac
