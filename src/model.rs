@@ -5,8 +5,8 @@
 //!   xmem             the runtime: a git checkout of xmem (or a link to one)
 //!   repos/           repos to build, or folders of them: each is a build
 //!   patches/xmem/    our changes, applied to xmem after every update
-//!   saves/<build>/   each build's VICTORY_DATA_DIR (the game's saves and settings)
-//!   backups/<build>/ zips of saves
+//!   saves/           the game's saves and settings, shared by every build (VICTORY_DATA_DIR)
+//!   backups/         zips of them
 //!   presets/         presets, one file each
 //!   (caches: every build shares the runtime's local/cache)
 //!   builds/<build>/  logs, sessions, what Laurel knows of the build
@@ -129,11 +129,12 @@ impl Laurel {
     pub fn logs(&self, b: &Build) -> PathBuf {
         self.state_dir(b).join("logs")
     }
-    pub fn saves(&self, b: &Build) -> PathBuf {
-        self.home.join("saves").join(&b.id)
+    /// One saves folder for every build (the game's VICTORY_DATA_DIR): the same progress in all of them.
+    pub fn saves(&self, _b: &Build) -> PathBuf {
+        self.home.join("saves")
     }
-    pub fn backups(&self, b: &Build) -> PathBuf {
-        self.home.join("backups").join(&b.id)
+    pub fn backups(&self, _b: &Build) -> PathBuf {
+        self.home.join("backups")
     }
     /// One cache for every build: translations are keyed by the translator's own build and made
     /// pipelines by its fingerprint, so builds share what they can and keep apart what they cannot.

@@ -494,7 +494,7 @@ fn title_id(l: &Laurel) -> String {
 fn refresh_saves(app: &App, st: &mut State, b: &Build) {
     let l = &st.l;
     let title = title_id(l);
-    let mine = saves::save_set(&b.name, &l.saves(b), &title);
+    let mine = saves::save_set("Your saves", &l.saves(b), &title);
     let mut items: Vec<Item> = mine
         .containers
         .iter()
@@ -507,8 +507,7 @@ fn refresh_saves(app: &App, st: &mut State, b: &Build) {
         items.push(Item { key: ss(""), title: ss("No saves yet"), detail: ss("Import some below, or play."), icon: icon("save"), action: ss(""), primary: false, current: false });
     }
     app.set_saves_mine(model(items));
-    let mut known: Vec<(String, PathBuf)> = l.cfg.builds.iter().filter(|x| x.id != b.id).map(|x| (format!("Build · {}", x.name), l.saves(x))).collect();
-    known.push(("xmem's own data folder".into(), l.xmem().join("local/data")));
+    let mut known: Vec<(String, PathBuf)> = vec![("xmem's own data folder".into(), l.xmem().join("local/data"))];
     for e in std::fs::read_dir(util::data_home().join("laurel")).into_iter().flatten().flatten() {
         known.push((format!("Old Laurel profile {}", e.file_name().to_string_lossy()), e.path().join("data")));
     }

@@ -51,13 +51,12 @@ pub fn find(l: &Laurel) -> Vec<Leftover> {
     for b in &l.cfg.builds {
         let logs = older(files(&l.logs(b), |n| n.starts_with("run-") && n.ends_with(".log")), 10);
         push(&mut out, &format!("{}: old session logs", b.name), format!("{} logs older than the newest 10", logs.len()), logs);
-        let bks = older(files(&l.backups(b), |n| n.ends_with(".zip")), 10);
-        push(&mut out, &format!("{}: old save backups", b.name), format!("{} backups older than the newest 10", bks.len()), bks);
-        let temp = l.saves(b).join(&title).join("temp");
-        let dumps = files(&temp, |n| n.ends_with(".dmp") || n.ends_with(".crash.log"));
-        push(&mut out, &format!("{}: crash dumps", b.name), format!("{} files the game wrote when it crashed", dumps.len()), dumps);
     }
-    for (dir, what) in [("cache", "caches"), ("builds", "logs and state"), ("saves", "saves")] {
+    let bks = older(files(&l.home.join("backups"), |n| n.ends_with(".zip")), 15);
+    push(&mut out, "Old save backups", format!("{} backups older than the newest 15", bks.len()), bks);
+    let dumps = files(&l.home.join("saves").join(&title).join("temp"), |n| n.ends_with(".dmp") || n.ends_with(".crash.log"));
+    push(&mut out, "Crash dumps", format!("{} files the game wrote when it crashed", dumps.len()), dumps);
+    for (dir, what) in [("cache", "caches"), ("builds", "logs and state")] {
         let gone: Vec<PathBuf> = std::fs::read_dir(l.home.join(dir))
             .into_iter()
             .flatten()
@@ -66,12 +65,7 @@ pub fn find(l: &Laurel) -> Vec<Leftover> {
             .map(|e| e.path())
             .collect();
         let names: Vec<String> = gone.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).collect();
-        if what == "saves" {
-            // saves of a removed build are kept unless asked separately: listed, named plainly
-            push(&mut out, "Saves of builds no longer listed", format!("{} (back them up first if you want them)", names.join(", ")), gone);
-        } else {
-            push(&mut out, &format!("{what} of builds no longer listed"), names.join(", "), gone);
-        }
+        push(&mut out, &format!("{what} of builds no longer listed"), names.join(", "), gone);
     }
     let x = l.xmem();
     let runs = older(files(&x.join("local/run"), |n| n.ends_with(".log")), 5);

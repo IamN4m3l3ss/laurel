@@ -375,7 +375,7 @@ export component App inherits Window {
             Rectangle { horizontal-stretch: 1; }
             Btn { ghost: true; text: "Open folder"; clicked => { open-folder("saves"); } }
         }
-        SectionTitle { text: "THIS BUILD'S SAVES"; height: 26px; vertical-alignment: bottom; }
+        SectionTitle { text: "YOUR SAVES · SHARED BY EVERY BUILD"; height: 26px; vertical-alignment: bottom; }
         for it in saves-mine: ItemView { item: it; busy: playing; act(k) => { item-act("mine", k); } }
         SectionTitle { text: "IMPORT FROM"; height: 26px; vertical-alignment: bottom; }
         Text { text: "Your saves are backed up first; restore them below."; color: Theme.muted; font-size: Theme.small; }

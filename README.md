@@ -11,7 +11,7 @@ Build, run and switch between game builds on Linux, all on one patched runtime.
 - **Quick switching:** every build shares one runtime and one shader and pipeline cache, so a new
   build starts in seconds.
 - **Presets:** built-in ones, the settings a repo's own launch script uses, and your own.
-- **Saves:** per build, with import, backup, export and restore.
+- **Saves:** one set shared by every build, with import, backup, export and restore.
 - **Live theming:** follows your Qt colour scheme through qtengine, so matugen and caelestia
   wallpaper colours apply, and changes with your wallpaper.
 - **Extras:** gamescope, MangoHud, FSR 4 upscaling and lsfg-vk frame generation.
@@ -53,7 +53,7 @@ make flex bison` and Wine. gamescope, MangoHud and zenity are optional.
 | Path | What |
 |---|---|
 | `repos/` | your builds' repos (links work too) |
-| `saves/`, `backups/` | each build's saves, and zips of them |
+| `saves/`, `backups/` | your saves, shared by every build, and zips of them |
 | `presets/` | your presets, one file each |
 | `patches/xmem/` | changes applied to the runtime after every update |
 | `builds/` | logs and sessions |
