@@ -62,6 +62,7 @@ pub fn find(l: &Laurel) -> Vec<Leftover> {
             .flatten()
             .flatten()
             .filter(|e| !ids.contains(&e.file_name().to_string_lossy().to_string()))
+            .filter(|e| !(dir == "cache" && e.file_name() == crate::model::SHARED_CACHE))
             .map(|e| e.path())
             .collect();
         let names: Vec<String> = gone.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).collect();

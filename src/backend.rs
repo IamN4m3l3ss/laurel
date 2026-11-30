@@ -3,7 +3,7 @@
 //!
 //! Every build runs through the runtime's run.sh (its patched RADV, vkd3d-proton, Wine and patched
 //! wineserver). run.sh takes another victory.exe through EXE=, and VAR=value arguments after the mode
-//! override its own settings, so each build gets its own saves folder (and caches, when it is not xmem).
+//! override its own settings: every build gets Laurel's saves folder and shared cache, both outside xmem.
 use crate::model::{self, Build, Laurel, XMEM_URL};
 use crate::util::{self, read, win};
 use serde_json::{Value, json};
@@ -115,7 +115,7 @@ pub fn first_conf(l: &Laurel) {
     }
     let mut text = String::new();
     if !l.cfg.game_dir.is_empty() {
-        text.push_str(&format!("GAME={}\n", l.cfg.game_dir));
+        text.push_str(&format!("GAME={}\n", sh_quote(&l.cfg.game_dir)));
     }
     if !system_wine().is_empty() {
         text.push_str("USE_SYSTEM_WINE=1\n");
@@ -127,6 +127,40 @@ pub fn run_conf(l: &Laurel) -> String {
     read(l.xmem().join("run.conf"))
 }
 
+/// run.conf is sourced by bash: a value is written in single quotes when it needs them.
+fn sh_quote(v: &str) -> String {
+    if !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+:,@%".contains(c)) {
+        v.to_string()
+    } else {
+        format!("'{}'", v.replace('\'', r"'\''"))
+    }
+}
+
+/// A key's value in run.conf, unquoted (the last line for it wins, as in bash).
+pub fn conf_value(conf: &str, key: &str) -> Option<String> {
+    let re = regex::Regex::new(&format!(r"(?m)^{key}=(.*)$")).unwrap();
+    let raw = re.captures_iter(conf).last()?[1].trim().to_string();
+    Some(if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+        raw[1..raw.len() - 1].replace(r"'\''", "'")
+    } else if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        raw[1..raw.len() - 1].to_string()
+    } else {
+        raw
+    })
+}
+
+/// Earlier Laurels wrote GAME and PROTON unquoted: a path with a space then ran its last word as
+/// a command ("Latest: command not found") and the setting was lost. Quotes such lines.
+pub fn repair_conf(l: &Laurel) {
+    let path = l.xmem().join("run.conf");
+    let text = read(&path);
+    let re = regex::Regex::new(r"(?m)^(GAME|PROTON)=([^'\x22\n]*[ \t][^\n]*?)[ \t]*$").unwrap();
+    let fixed = re.replace_all(&text, |c: &regex::Captures| format!("{}={}", &c[1], sh_quote(c[2].trim()))).to_string();
+    if fixed != text {
+        let _ = std::fs::write(path, fixed);
+    }
+}
+
 pub fn set_conf(l: &Laurel, key: &str, value: Option<&str>) {
     let path = l.xmem().join("run.conf");
     let text = read(&path);
@@ -136,7 +170,7 @@ pub fn set_conf(l: &Laurel, key: &str, value: Option<&str>) {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
-        text.push_str(&format!("{key}={v}\n"));
+        text.push_str(&format!("{key}={}\n", sh_quote(v)));
     }
     let _ = std::fs::write(path, text);
 }
@@ -217,7 +251,9 @@ pub fn vars(b: &Build) -> Vec<(String, String)> {
 }
 
 fn pairs(l: &Laurel, b: &Build) -> Vec<String> {
-    let mut p: Vec<String> = vars(b).into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+    // first, so a VICTORY_CACHE_DIR among the build's own values still wins
+    let mut p = vec![format!("VICTORY_CACHE_DIR={}", win(l.cache(b)))];
+    p.extend(vars(b).into_iter().map(|(k, v)| format!("{k}={v}")));
     p.push(format!("VICTORY_DATA_DIR={}", win(l.saves(b))));
     p
 }
@@ -231,6 +267,8 @@ fn fg_pairs(l: &Laurel, b: &Build) -> Vec<String> {
 
 pub fn command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
     let x = l.xmem();
+    repair_conf(l);
+    let _ = std::fs::create_dir_all(l.cache(b));
     let s = |v: &str| v.to_string();
     let base_env = vec![(s("EXE"), l.exe(b).display().to_string()), (s("CONSOLE"), b.console.clone()), (s("MUTE"), if b.mute { s("1") } else { s("0") })];
     let script = |body: &str, args: Vec<String>| {
@@ -503,11 +541,23 @@ pub fn checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
     let conf = run_conf(l);
     if conf.lines().any(|line| line.trim() == "USE_SYSTEM_WINE=1") {
         let ver = system_wine();
+        // As tools/play-wine.sh decides: a patched wineserver is used only when one was built and
+        // its version matches. setup.sh builds none when xmem's wine.patch does not apply to this Wine
+        // (11.x after the mapped-view refactor) and the game then runs on Wine's own; that is not an error.
+        let built = x.join("deps/wineserver/server/wineserver").exists();
         let server = read(x.join("deps/wineserver/version")).trim().to_string();
-        let ok = !ver.is_empty() && server == ver;
-        out.push(row("wine", ok, "Wine", if ok { format!("{ver} with xmem's wineserver") } else { format!("{ver}: xmem's wineserver is for {}", if server.is_empty() { "nothing yet" } else { &server }) }, if ok { "" } else { "Set up" }));
+        let (ok, detail) = if ver.is_empty() {
+            (false, "no wine found".to_string())
+        } else if !built {
+            (true, format!("{ver} with its own wineserver (xmem's patch is not used for this Wine)"))
+        } else if server == ver {
+            (true, format!("{ver} with xmem's wineserver"))
+        } else {
+            (false, format!("{ver}: xmem's wineserver is for {}", if server.is_empty() { "an unknown Wine" } else { &server }))
+        };
+        out.push(row("wine", ok, "Wine", detail, if ok { "" } else { "Set up" }));
     } else {
-        let proton = regex::Regex::new(r"(?m)^PROTON=.*/([^/\s]+)\s*$").unwrap().captures(&conf).map(|c| c[1].to_string()).unwrap_or_else(|| "auto".into());
+        let proton = conf_value(&conf, "PROTON").and_then(|p| Path::new(&p).file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_else(|| "auto".into());
         out.push(row("wine", true, "Wine", format!("Proton: {proton}"), ""));
     }
     let game = l.game();
@@ -540,4 +590,25 @@ pub fn checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
     let detail = if book > 0 { format!("{detail} · book {}", util::human(book)) } else { format!("{detail} · nothing recorded") };
     out.push(row("warm", made > 0 || book == 0, "Pipelines", detail, if book > 0 { "Warm" } else { "" }));
     out
+}
+
+#[cfg(test)]
+mod conf_tests {
+    use super::*;
+    #[test]
+    fn quoting_round_trips() {
+        for v in ["/usr/share/steam/compatibilitytools.d/proton-cachyos-slr", "/home/x/Steam/GE-Proton Latest", "it's", ""] {
+            let conf = format!("A=1\nPROTON={}\nB=2\n", sh_quote(v));
+            assert_eq!(conf_value(&conf, "PROTON").as_deref(), Some(v));
+        }
+        assert_eq!(sh_quote("/a/b"), "/a/b");
+        assert_eq!(sh_quote("/a/b c"), "'/a/b c'");
+    }
+    #[test]
+    fn repair_only_touches_unquoted_spaces() {
+        let re = regex::Regex::new(r"(?m)^(GAME|PROTON)=([^'\x22\n]*[ \t][^\n]*?)[ \t]*$").unwrap();
+        let fix = |t: &str| re.replace_all(t, |c: &regex::Captures| format!("{}={}", &c[1], sh_quote(c[2].trim()))).to_string();
+        assert_eq!(fix("PROTON=/s/GE-Proton Latest\nGAME=/g\n"), "PROTON='/s/GE-Proton Latest'\nGAME=/g\n");
+        assert_eq!(fix("PROTON='/s/a b'\nGAME=/g\nX=a b\n"), "PROTON='/s/a b'\nGAME=/g\nX=a b\n");
+    }
 }

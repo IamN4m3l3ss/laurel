@@ -312,7 +312,7 @@ fn global_rows(st: &State) -> Vec<Opt> {
         {
             let conf = backend::run_conf(l);
             let system = conf.lines().any(|x| x.trim() == "USE_SYSTEM_WINE=1");
-            let current = regex::Regex::new(r"(?m)^PROTON=(.*)$").unwrap().captures(&conf).map(|c| c[1].trim().to_string());
+            let current = backend::conf_value(&conf, "PROTON");
             let mut names = vec![ss("System Wine")];
             let mut index = 0;
             for (i, p) in backend::protons().iter().enumerate() {

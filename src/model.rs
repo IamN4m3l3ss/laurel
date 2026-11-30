@@ -8,7 +8,7 @@
 //!   saves/           the game's saves and settings, shared by every build (VICTORY_DATA_DIR)
 //!   backups/         zips of them
 //!   presets/         presets, one file each
-//!   (caches: every build shares the runtime's local/cache)
+//!   cache/shared/    shader translations and made pipelines, shared by every build (VICTORY_CACHE_DIR)
 //!   builds/<build>/  logs, sessions, what Laurel knows of the build
 use crate::util::{self, read};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const XMEM_URL: &str = "https://github.com/lobomfz/VIctory-xmem";
+/// The folder in cache/ every build shares (not a build's id, so cleanup and removing a build leave it).
+pub const SHARED_CACHE: &str = "shared";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
@@ -94,7 +96,23 @@ impl Laurel {
             let _ = std::fs::create_dir_all(home.join(d));
         }
         let cfg: Config = serde_json::from_str(&read(home.join("laurel.json"))).unwrap_or_default();
-        Laurel { home, cfg }
+        let l = Laurel { home, cfg };
+        l.move_old_cache();
+        l
+    }
+
+    /// The shared cache used to be xmem's local/cache, inside the runtime's source tree; builds
+    /// whose asset policy has no exception for local/ refuse it. Moved once, so nothing is translated again.
+    fn move_old_cache(&self) {
+        let new = self.home.join("cache").join(SHARED_CACHE);
+        if new.exists() {
+            return;
+        }
+        let old = self.xmem().join("local/cache");
+        let has = std::fs::read_dir(&old).map(|mut r| r.next().is_some()).unwrap_or(false);
+        if !(has && std::fs::rename(&old, &new).is_ok()) {
+            let _ = std::fs::create_dir_all(&new);
+        }
     }
 
     pub fn save(&self) {
@@ -138,8 +156,9 @@ impl Laurel {
     }
     /// One cache for every build: translations are keyed by the translator's own build and made
     /// pipelines by its fingerprint, so builds share what they can and keep apart what they cannot.
+    /// Outside the xmem checkout: a build refuses game-derived data inside any VIctory source tree.
     pub fn cache(&self, _b: &Build) -> PathBuf {
-        self.xmem().join("local/cache")
+        self.home.join("cache").join(SHARED_CACHE)
     }
 
     pub fn source(&self, b: &Build) -> PathBuf {
@@ -167,7 +186,7 @@ impl Laurel {
         let base = util::slug(name);
         let mut id = base.clone();
         let mut n = 2;
-        while self.cfg.builds.iter().any(|b| b.id == id) {
+        while id == SHARED_CACHE || self.cfg.builds.iter().any(|b| b.id == id) {
             id = format!("{base}-{n}");
             n += 1;
         }
