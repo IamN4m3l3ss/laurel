@@ -1,9 +1,8 @@
 name: AppImage
 
-# Every push to main builds an AppImage (under the run's Artifacts); a v* tag also makes a release.
+# A v* tag builds the AppImage and makes a release; it can also be started by hand (Actions → Run workflow).
 on:
   push:
-    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
