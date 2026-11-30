@@ -112,6 +112,8 @@ export component App inherits Window {
     in property <[Opt]> launch;
     in property <[Check]> checks;
     in property <string> update-note;
+    in property <bool> update-can;
+    in property <bool> restart-ready;
     in property <string> fps-big: "—";
     in property <string> fps-detail: "not running";
     in property <[string]> recent;
@@ -274,7 +276,8 @@ export component App inherits Window {
                             spacing: 8px; min-height: 34px;
                             Icon { source: @image-url("icons/refresh.svg"); tint: Theme.accent; y: (parent.height - self.height) / 2; }
                             Text { text: update-note; color: Theme.text; font-size: Theme.small; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
-                            Btn { y: (parent.height - self.height) / 2; text: "Update"; primary: true; enabled: !busy && !playing; clicked => { fix("update"); } }
+                            if update-can: Btn { y: (parent.height - self.height) / 2; text: "Update"; primary: true; enabled: !busy && !playing; clicked => { fix("update"); } }
+                            if restart-ready: Btn { y: (parent.height - self.height) / 2; text: "Restart"; primary: true; clicked => { fix("restart"); } }
                         }
                         Flickable {
                             vertical-stretch: 1; max-height: 100000px;

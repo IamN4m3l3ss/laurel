@@ -16,6 +16,8 @@ Build, run and switch between game builds on Linux, all on one patched runtime.
   wallpaper colours apply, and changes with your wallpaper.
 - **Extras:** gamescope, MangoHud, FSR 4 upscaling and lsfg-vk frame generation.
 - **Clean up:** finds old logs, crash dumps and leftovers, with their sizes.
+- **Updates itself:** the AppImage from the newest release, or a git checkout by pulling and building
+  again; the new version starts when you press Restart.
 
 ## Install
 

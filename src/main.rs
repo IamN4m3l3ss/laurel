@@ -6,6 +6,7 @@ mod model;
 mod options;
 mod presets;
 mod saves;
+mod selfupdate;
 mod tasks;
 mod theme;
 mod util;
@@ -66,6 +67,8 @@ struct State {
     last_update_check: Option<Instant>,
     leftovers: Vec<cleanup::Leftover>,
     leftovers_note: String,
+    /// A new Laurel is in place: used after a restart.
+    restart_ready: Option<String>,
 }
 
 type S = Rc<RefCell<State>>;
@@ -323,7 +326,7 @@ fn global_rows(st: &State) -> Vec<Opt> {
             w.index = index;
             w
         },
-        o("g:autoupdate", "Update xmem and repos on start", "fetches GitHub; updates and rebuilds when idle".into(), 0, l.cfg.auto_update, String::new(), ""),
+        o("g:autoupdate", "Update Laurel, xmem and repos", format!("checks GitHub at start and every 30 min; updates when idle (Laurel {})", selfupdate::current()), 0, l.cfg.auto_update, String::new(), ""),
         o("g:autobuild", "Build new repos", "as soon as they appear in repos/".into(), 0, l.cfg.auto_build, String::new(), ""),
         o("g:home", "Laurel folder", l.home.display().to_string(), 3, false, String::new(), "Open"),
     ]
@@ -431,6 +434,11 @@ fn refresh_checks(app: &App, st: &mut State) {
     app.set_checks(model(rows));
     let ups = st.updates.lock().unwrap().clone();
     let mut parts = vec![];
+    if let Some(v) = &st.restart_ready {
+        parts.push(format!("{v}: restart to use it"));
+    } else if let Some((_, s)) = ups.get("laurel") {
+        parts.push(s.first().cloned().unwrap_or_default());
+    }
     if let Some((n, subj)) = ups.get("xmem") {
         parts.push(format!("xmem: {n} new ({})", subj.first().cloned().unwrap_or_default()));
     }
@@ -443,6 +451,8 @@ fn refresh_checks(app: &App, st: &mut State) {
         parts.push("xmem is not connected to GitHub yet".into());
     }
     app.set_update_note(ss(parts.join(" · ")));
+    app.set_update_can(!ups.is_empty() || (!backend::is_git(&st.l) && st.l.xmem().join("run.sh").exists()));
+    app.set_restart_ready(st.restart_ready.is_some());
     let recent: Vec<SharedString> = backend::sessions(&st.l, &b, 4)
         .iter()
         .take(3)
@@ -610,6 +620,10 @@ fn start_next(st: &mut State) {
             let name = id.trim_end_matches('/').trim_end_matches(".git").rsplit('/').next().unwrap_or("repo").to_string();
             Some(backend::Cmd { argv: vec!["git".into(), "clone".into(), "--progress".into(), "--filter=blob:none".into(), id.clone(), l.home.join("repos").join(name).display().to_string()], env: vec![], cwd: l.home.clone() })
         }
+        "selfupdate" => {
+            let url = st.updates.lock().unwrap().get("laurel").and_then(|(_, s)| s.get(1).cloned()).unwrap_or_default();
+            selfupdate::command(&url)
+        }
         "getxmem" => Some(backend::Cmd { argv: vec!["git".into(), "clone".into(), "--progress".into(), model::XMEM_URL.into(), l.home.join("xmem").display().to_string()], env: vec![], cwd: l.home.clone() }),
         "pull" => l.cfg.builds.iter().find(|b| b.id == id).map(|b| backend::Cmd {
             argv: vec![
@@ -685,6 +699,10 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
                         st.enqueue("build", &id);
                     }
                 }
+            }
+            "selfupdate" => {
+                let label = st.updates.lock().unwrap().remove("laurel").and_then(|(_, s)| s.first().cloned()).unwrap_or_else(|| "Laurel updated".into());
+                st.restart_ready = Some(label.replace(" is out", "").replace(" on GitHub", ""));
             }
             "update" | "pull" => {
                 st.updates.lock().unwrap().remove(if mode == "update" { "xmem" } else { &id });
@@ -795,6 +813,14 @@ fn check_updates(st: &mut State) {
     let x = st.l.xmem();
     let repos: Vec<(String, PathBuf)> = st.l.cfg.builds.iter().filter(|b| b.kind == "repo").map(|b| (b.id.clone(), st.l.source(b))).filter(|(_, p)| p.join(".git").exists()).collect();
     std::thread::spawn(move || {
+        match selfupdate::check() {
+            Some((label, url)) => {
+                ups.lock().unwrap().insert("laurel".into(), (1, vec![label, url]));
+            }
+            None => {
+                ups.lock().unwrap().remove("laurel");
+            }
+        }
         if let Some((n, s)) = backend::check_update(&x) {
             let mut g = ups.lock().unwrap();
             if n > 0 { g.insert("xmem".into(), (n, s)); } else { g.remove("xmem"); }
@@ -952,6 +978,9 @@ fn tick(app: &App, st: &mut State) {
         // updates found and nothing running: apply them
         if st.l.cfg.auto_update && !st.busy() && !st.playing() && st.queue.is_empty() {
             let ups = st.updates.lock().unwrap().clone();
+            if ups.contains_key("laurel") && st.restart_ready.is_none() {
+                st.enqueue("selfupdate", "laurel");
+            }
             if ups.contains_key("xmem") && backend::is_git(&st.l) {
                 st.enqueue("update", "xmem");
             }
@@ -960,7 +989,7 @@ fn tick(app: &App, st: &mut State) {
                 st.queue.push_back(("build".into(), b.id.clone()));
             }
             if !st.queue.is_empty() {
-                st.updates.lock().unwrap().clear();
+                st.updates.lock().unwrap().retain(|k, _| k == "laurel");
                 start_next(st);
                 changed = true;
             }
@@ -1167,8 +1196,12 @@ fn wire(app: &App, s: &S) {
                 st.enqueue("shaders", &cur);
                 st.enqueue("warm", &cur);
             }
+            "restart" => selfupdate::restart(),
             "update" => {
                 let ups = st.updates.lock().unwrap().clone();
+                if ups.contains_key("laurel") && st.restart_ready.is_none() {
+                    st.enqueue("selfupdate", "laurel");
+                }
                 if !backend::is_git(&st.l) || ups.contains_key("xmem") {
                     st.enqueue("update", "xmem");
                 }
@@ -1176,7 +1209,7 @@ fn wire(app: &App, s: &S) {
                     st.queue.push_back(("pull".into(), b.id.clone()));
                     st.queue.push_back(("build".into(), b.id.clone()));
                 }
-                st.updates.lock().unwrap().clear();
+                st.updates.lock().unwrap().retain(|k, _| k == "laurel");
             }
             "runtime" if !st.l.xmem().join("run.sh").exists() => st.enqueue("getxmem", "xmem"),
             "runtime" | "wine" => st.enqueue("setup", &cur),
@@ -1421,6 +1454,7 @@ fn new_state() -> State {
         sel: 0,
         last_slow: Instant::now() - Duration::from_secs(5),
         last_update_check: None,
+        restart_ready: None,
         leftovers: vec![],
         leftovers_note: "Look for old logs, crash dumps, what removed builds left, and old setups' prefixes and folders.".into(),
     }
@@ -1455,6 +1489,19 @@ fn main() -> Result<(), slint::PlatformError> {
     // git never asks for a password (update checks of private remotes just fail quietly)
     unsafe { std::env::set_var("GIT_TERMINAL_PROMPT", "0") };
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--check-update") {
+        let how = match selfupdate::install() {
+            selfupdate::Install::AppImage(p) => format!("AppImage {}", p.display()),
+            selfupdate::Install::Source(p) => format!("git checkout {}", p.display()),
+            selfupdate::Install::Unknown => "unknown (no updates)".into(),
+        };
+        println!("Laurel {} · {how}", selfupdate::current());
+        match selfupdate::check() {
+            Some((label, url)) => println!("{label} {url}"),
+            None => println!("up to date"),
+        }
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("--leftovers") {
         let st = new_state();
         for o in cleanup::find(&st.l) {
