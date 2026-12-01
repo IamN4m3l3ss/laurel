@@ -18,6 +18,8 @@ Build, run and switch between game builds on Linux, on AMD or NVIDIA.
 - **Settings in tabs:** the build's own settings, every switch it reads, the runtime and Laurel itself.
   Under Runtime: pick Wine or Proton, turn off the patched RADV, vkd3d-proton or wineserver one at a
   time, and turn patches for the runtime or any build on and off.
+- **Mod menu:** add Z-ROX once (its zip or exe) and a switch on the main screen puts its menu into
+  the game at each start, in the game's own Wine session.
 - **Controllers:** one switch on the main screen makes DualSense and DualShock show up as the Xbox
   controller the game reads.
 - **Prefixes:** changing Wine or Proton moves to a prefix made with it and keeps the old one for
@@ -28,8 +30,8 @@ Build, run and switch between game builds on Linux, on AMD or NVIDIA.
 - **Saves:** one set shared by every build, with import, backup, export and restore.
 - **Live theming:** follows your Qt colour scheme through qtengine, so matugen and caelestia
   wallpaper colours apply, and changes with your wallpaper.
-- **Extras:** gamescope, MangoHud (minimal to full detail), FSR 4 upscaling and lsfg-vk frame
-  generation.
+- **Extras:** gamescope, MangoHud (minimal to full detail, with frame generation and upscaling
+  shown), FSR 4 upscaling and lsfg-vk frame generation.
 - **Logs:** the game's, the jobs' and Laurel's own, each with a Copy button for reports.
 - **Clean up:** finds old logs, crash dumps and leftovers, with their sizes.
 - **Updates itself:** the AppImage from the newest release, or a git checkout by pulling and building
@@ -81,6 +83,7 @@ fails says what to do about it.
 | `patches/xmem/`, `patches/<build>/` | patches for the runtime or a build, each one on or off |
 | `prefixes/` | prefixes made in Settings → Runtime |
 | `deps/` | the shader compiler for NVIDIA builds |
+| `mods/` | the mod menu, once added |
 | `builds/` | logs and sessions |
 
 ## License

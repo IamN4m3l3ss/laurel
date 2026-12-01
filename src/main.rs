@@ -39,6 +39,7 @@ enum Async {
     PatchFile(PathBuf),
     PrefixRemoved(String, Result<(), String>),
     Notice(String),
+    ZroxFile(PathBuf),
 }
 
 struct State {
@@ -303,6 +304,18 @@ fn launch_rows(st: &mut State, b: &Build) -> Vec<Opt> {
     pad.on = state.unwrap_or(st.l.cfg.ps_xinput);
     pad.enabled = state.is_some();
     rows.push(pad);
+    // the mod menu: added once (its zip or exe), then on or off
+    let mut menu = if runtime::zrox_exe(&st.l).exists() {
+        let mut t = opt("r:zrox", "Mod menu (Z-ROX)", "F4 or RB + D-pad left in game".into(), 0);
+        t.on = st.l.cfg.zrox;
+        t
+    } else {
+        let mut a = opt("r:zrox-add", "Mod menu (Z-ROX)", "its zip or Z-ROX.exe".into(), 3);
+        a.action = ss("Add…");
+        a
+    };
+    menu.enabled = true;
+    rows.push(menu);
     rows
 }
 
@@ -1467,6 +1480,14 @@ fn tick(app: &App, st: &mut State) {
                 st.leftovers = v;
             }
             Async::Notice(text) => st.flash(&text, false),
+            Async::ZroxFile(p) => match runtime::zrox_add(&st.l, &p) {
+                Ok(()) => {
+                    st.l.cfg.zrox = true;
+                    st.l.save();
+                    st.flash("Z-ROX added: it goes into the game at each start (F4 opens it)", true);
+                }
+                Err(e) => st.flash(&format!("Could not add Z-ROX: {e}"), false),
+            },
             Async::PrefixRemoved(label, r) => {
                 match r {
                     Ok(()) => st.flash(&format!("Deleted {label}"), true),
@@ -1698,6 +1719,11 @@ fn wire(app: &App, s: &S) {
     });
     cb!(on_opt_toggled, |st, app, id: SharedString, v: bool| {
         st.note(&format!("ui: {id} set to {v}"));
+        if id.as_str() == "r:zrox" {
+            st.l.cfg.zrox = v;
+            st.l.save();
+            st.flash(if v { "Z-ROX goes into the game at its next start (F4 opens it)" } else { "Z-ROX off" }, true);
+        }
         if id.as_str() == "r:controller" {
             st.l.cfg.ps_xinput = v;
             st.l.save();
@@ -1845,6 +1871,7 @@ fn wire(app: &App, s: &S) {
                 st.enqueue("dxc", &st.l.cfg.current.clone());
                 start_next(st);
             }
+            "r:zrox-add" => pick(st, "Z-ROX: its zip or Z-ROX.exe", false, Async::ZroxFile),
             x if x.starts_with("r:delprefix:") => {
                 let path = x["r:delprefix:".len()..].parse::<usize>().ok().and_then(|i| st.prefix_rows.get(i).cloned());
                 if let Some(target) = path.as_ref().and_then(|p| runtime::deletable(&st.l, p)) {

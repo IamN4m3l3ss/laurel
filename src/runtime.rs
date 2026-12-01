@@ -428,6 +428,83 @@ echo "controllers: DisableHidraw=$4""#;
     Cmd { argv: vec!["bash".into(), "-c".into(), body.into(), "laurel".into(), rt(l).display().to_string(), pre, key.into(), value.into()], env: vec![], cwd: l.home.clone() }
 }
 
+// ------------------------------------------------------------------------------- mod menu
+/// Z-ROX's injector, as added (it puts its mod menu into the running game: nothing on disk changes).
+pub fn zrox_exe(l: &Laurel) -> PathBuf {
+    l.home.join("mods/zrox/Z-ROX.exe")
+}
+
+/// Puts Z-ROX.exe in place from what was picked: the exe itself, or the zip it comes in (its
+/// README and patch come along, for reading).
+pub fn zrox_add(l: &Laurel, picked: &Path) -> Result<(), String> {
+    let dir = l.home.join("mods/zrox");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if picked.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")) {
+        let ok = Command::new("unzip")
+            .args(["-o", "-j", "-q"])
+            .arg(picked)
+            .args(["*Z-ROX.exe", "*README.txt", "*.patch", "-x", "*/source/*", "-d"])
+            .arg(&dir)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok || !zrox_exe(l).exists() {
+            return Err("no Z-ROX.exe in that zip".into());
+        }
+        return Ok(());
+    }
+    std::fs::copy(picked, zrox_exe(l)).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Starts Z-ROX.exe beside a game just launched, in the game's own Wine session: it waits for the
+/// game process, then runs the injector with the same Wine, prefix and wineserver. xmem's run.sh
+/// starts the game in a user namespace of its own (as root there, where Wine's server lives), so
+/// the injector enters that namespace; on the plain path Proton runs it in the game's prefix.
+pub fn zrox_command(l: &Laurel, b: &Build) -> Option<Cmd> {
+    let exe = zrox_exe(l);
+    if !l.cfg.zrox || !exe.exists() {
+        return None;
+    }
+    let wait = r#"for i in $(seq 1 300); do pgrep -f '(victory|whiplash-nvidia)\.exe (run|play)' >/dev/null && break; sleep 1; done"#;
+    if kind(l, b) == Kind::Plain {
+        let game = nv_command(l, b, "play")?;
+        let mut env = game.env;
+        let proton = nv_proton(l)?;
+        let runner = if umu() {
+            env.push(("PROTON_VERB".into(), "runinprefix".into()));
+            "umu-run \"$1\"".to_string()
+        } else {
+            format!("{} runinprefix \"$1\"", crate::backend::sh_quote(&proton.join("proton").display().to_string()))
+        };
+        let body = format!("{wait}\necho \"[laurel] starting Z-ROX\"\nsleep 5\nexec {runner}");
+        // from the game folder: Z-ROX looks for the game file there
+        return Some(Cmd { argv: vec!["bash".into(), "-c".into(), body, "laurel".into(), exe.display().to_string()], env, cwd: l.game() });
+    }
+    let body = format!(
+        r#"{wait}
+sleep 3
+me=$(readlink /proc/self/ns/user)
+target=""
+for pid in $(pgrep -f '(victory|whiplash-nvidia)\.exe (run|play)'); do
+  ns=$(readlink /proc/$pid/ns/user 2>/dev/null) || continue
+  if [ "$ns" != "$me" ]; then target=$pid; break; fi
+done
+# from the game folder: Z-ROX looks for the game file there (else it asks with a file picker)
+run='source "$1/env.sh" >/dev/null 2>&1; export WINEPREFIX="$2" WINEDEBUG=-all WINESERVER="$WINESERVER_BIN"; cd "$4"; exec "$WINE_BIN" "$3"'
+echo "[laurel] starting Z-ROX${{target:+ inside the namespace of process $target}}"
+if [ -n "$target" ]; then
+  # as root there, like the game (Wine finds its server by user); unshare -r denies setgroups,
+  # so the credentials are set, not dropped
+  exec nsenter -t "$target" -U -m -n --preserve-credentials -S 0 -G 0 bash -c "$run" zrox "$1" "$2" "$3" "$4"
+fi
+exec bash -c "$run" zrox "$1" "$2" "$3" "$4""#
+    );
+    Some(Cmd {
+        argv: vec!["bash".into(), "-c".into(), body, "laurel".into(), root(l, b).display().to_string(), prefix_for(l, b).display().to_string(), exe.display().to_string(), l.game().display().to_string()],
+        env: vec![],
+        cwd: l.game(),
+    })
+}
+
 // ----------------------------------------------------------------------------------- patches
 /// Patch folders: "xmem" for the runtime, a build's id for that build's repo.
 pub fn patch_dir(l: &Laurel, target: &str) -> PathBuf {
@@ -852,6 +929,33 @@ mod tests {
         let nv = Build { id: "nv".into(), kind: "repo".into(), source: "/x/VIctory-NVIDIA".into(), ..Default::default() };
         let amd = Build { id: "amd".into(), kind: "repo".into(), source: "/x/victory-amd".into(), ..Default::default() };
         assert!(!fits(&l, &nv) && fits(&l, &amd));
+    }
+
+    /// The mod menu's helper: a valid script on both paths, entering the game's namespace on xmem's.
+    #[test]
+    fn mod_menu_helper() {
+        let dir = std::env::temp_dir().join(format!("laurel-zrox-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("mods/zrox")).unwrap();
+        std::fs::write(dir.join("mods/zrox/Z-ROX.exe"), b"MZ").unwrap();
+        let mut l = Laurel { home: dir.clone(), cfg: Default::default() };
+        l.cfg.gpu = "amd".into();
+        let b = Build { id: "x".into(), kind: "xmem".into(), ..Default::default() };
+        l.cfg.builds.push(b.clone());
+        assert!(zrox_command(&l, &b).is_none(), "off");
+        l.cfg.zrox = true;
+        let check = |c: &Cmd| {
+            let ok = Command::new("bash").args(["-n", "-c", &c.argv[2]]).status().unwrap().success();
+            assert!(ok, "{}", c.argv[2]);
+        };
+        let c = zrox_command(&l, &b).unwrap();
+        check(&c);
+        assert!(c.argv[2].contains("nsenter -t \"$target\" -U -m -n --preserve-credentials -S 0 -G 0"));
+        l.cfg.amd_runtime = "proton".into();
+        if let Some(c) = zrox_command(&l, &b) {
+            check(&c);
+            assert!(c.argv[2].contains("runinprefix") || c.env.iter().any(|(k, v)| k == "PROTON_VERB" && v == "runinprefix"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A patch turned on is applied, turned off is taken back, and the rest of the repo is left alone.

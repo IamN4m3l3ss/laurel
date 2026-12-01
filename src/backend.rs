@@ -186,7 +186,7 @@ pub fn run_conf(l: &Laurel) -> String {
 }
 
 /// run.conf is sourced by bash: a value is written in single quotes when it needs them.
-fn sh_quote(v: &str) -> String {
+pub fn sh_quote(v: &str) -> String {
     if !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+:,@%".contains(c)) {
         v.to_string()
     } else {
@@ -501,13 +501,17 @@ fn mangohud_conf(l: &Laurel, b: &Build) -> PathBuf {
     let dir = l.state_dir(b);
     let _ = std::fs::create_dir_all(&dir);
     let conf = dir.join("mangohud.conf");
-    let _ = std::fs::write(&conf, hud_config(&b.hud_level, &l.home.join("hud-stats.sh"), &l.logs(b)));
+    // frame generation (its multiplier, when lsfg-vk can run) and the upscaling chosen
+    let fg = if b.fg > 1 && lsfg_status(l).0 { b.fg } else { 0 };
+    let fsr = b.values.get("VICTORY_FSR_4K").map(String::as_str);
+    let upscaling = crate::options::FSR.iter().find(|(_, v)| *v == fsr).map(|(label, _)| *label).unwrap_or("Off");
+    let _ = std::fs::write(&conf, hud_config(&b.hud_level, &l.home.join("hud-stats.sh"), &l.logs(b), fg, upscaling));
     conf
 }
 
 /// MangoHud's config for a level of detail. Of the game's own numbers only draws and dropped draws
 /// are shown (Detailed and Full), as two short rows: longer ones did not fit its columns.
-pub fn hud_config(level: &str, stats: &Path, logs: &Path) -> String {
+pub fn hud_config(level: &str, stats: &Path, logs: &Path, fg: u32, upscaling: &str) -> String {
     let common = "legacy_layout=false\nposition=top-left\nround_corners=8\ntoggle_hud=Shift_R+F12\nfps_sampling_period=500\n";
     let standard = "fps\nframetime\nframe_timing\ngpu_stats\ncpu_stats\nvram\nram\n";
     let detailed = "gpu_temp\ngpu_core_clock\ngpu_power\ncpu_temp\ncpu_mhz\nswap\nprocmem\n";
@@ -517,11 +521,19 @@ pub fn hud_config(level: &str, stats: &Path, logs: &Path) -> String {
     } else {
         String::new()
     };
+    // on every level: frame generation's output and multiplier ("off" without it), the upscaling
+    let fg_row = if fg > 1 && stats.exists() {
+        format!("custom_text=FG\nexec={} fg {} {fg}\n", stats.display(), logs.display())
+    } else {
+        "custom_text=FG\nexec=echo off\n".to_string()
+    };
+    let up_row = format!("custom_text=Upscaling\nexec=echo {}\n", upscaling.replace(['\'', '"', ';', '`', '$'], ""));
+    let extra = format!("{fg_row}{up_row}");
     match level {
-        "minimal" => format!("{common}font_size=18\nbackground_alpha=0.3\nhorizontal\nhud_compact\nfps\nframetime\n"),
-        "detailed" => format!("{common}font_size=20\nbackground_alpha=0.5\n{standard}{detailed}{game}"),
-        "full" => format!("{common}font_size=20\nbackground_alpha=0.5\n{standard}{detailed}{full}{game}"),
-        _ => format!("{common}font_size=20\nbackground_alpha=0.4\n{standard}"),
+        "minimal" => format!("{common}font_size=18\nbackground_alpha=0.3\nhorizontal\nhud_compact\nfps\nframetime\n{extra}"),
+        "detailed" => format!("{common}font_size=20\nbackground_alpha=0.5\n{standard}{detailed}{extra}{game}"),
+        "full" => format!("{common}font_size=20\nbackground_alpha=0.5\n{standard}{detailed}{full}{extra}{game}"),
+        _ => format!("{common}font_size=20\nbackground_alpha=0.4\n{standard}{extra}"),
     }
 }
 
@@ -568,6 +580,12 @@ pub fn launch(l: &Laurel, b: &Build) -> std::io::Result<(Child, PathBuf)> {
         .stderr(err)
         .process_group(0)
         .spawn()?;
+    // the mod menu, beside it in the game's Wine session (its output in the same log)
+    if let Some(z) = runtime::zrox_command(l, b) {
+        if let (Ok(o), Ok(e)) = (std::fs::OpenOptions::new().append(true).open(&log), std::fs::OpenOptions::new().append(true).open(&log)) {
+            let _ = Command::new(&z.argv[0]).args(&z.argv[1..]).envs(z.env).current_dir(&z.cwd).stdin(Stdio::null()).stdout(o).stderr(e).process_group(0).spawn();
+        }
+    }
     set_meta(l, b, &[("last_played", json!(util::now()))]);
     Ok((child, log))
 }
@@ -910,6 +928,27 @@ mod conf_tests {
         let fix = |t: &str| re.replace_all(t, |c: &regex::Captures| format!("{}={}", &c[1], sh_quote(c[2].trim()))).to_string();
         assert_eq!(fix("PROTON=/s/GE-Proton Latest\nGAME=/g\n"), "PROTON='/s/GE-Proton Latest'\nGAME=/g\n");
         assert_eq!(fix("PROTON='/s/a b'\nGAME=/g\nX=a b\n"), "PROTON='/s/a b'\nGAME=/g\nX=a b\n");
+    }
+}
+
+#[cfg(test)]
+mod hud_tests {
+    use super::*;
+
+    /// Every level shows frame generation ("off" without it) and the upscaling; the game's draws
+    /// only on Detailed and Full.
+    #[test]
+    fn hud_levels() {
+        let (stats, logs) = (Path::new("/bin/sh"), Path::new("/x/logs"));
+        for level in ["minimal", "standard", "detailed", "full"] {
+            let off = hud_config(level, stats, logs, 0, "Off");
+            assert!(off.contains("custom_text=FG\nexec=echo off\n"), "{level}");
+            assert!(off.contains("custom_text=Upscaling\nexec=echo Off\n"), "{level}");
+            let on = hud_config(level, stats, logs, 3, "FSR 4 Quality");
+            assert!(on.contains("exec=/bin/sh fg /x/logs 3\n"), "{level}");
+            assert!(on.contains("exec=echo FSR 4 Quality\n"), "{level}");
+            assert_eq!(on.contains("custom_text=Draws"), level == "detailed" || level == "full", "{level}");
+        }
     }
 }
 

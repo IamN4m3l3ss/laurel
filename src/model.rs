@@ -95,6 +95,8 @@ pub struct Config {
     pub xmem_off: Vec<String>,
     /// PlayStation controllers as XInput (winebus DisableHidraw=1), put into every prefix made.
     pub ps_xinput: bool,
+    /// Z-ROX's mod menu put into the game at each start (its injector, mods/zrox/Z-ROX.exe).
+    pub zrox: bool,
     /// Defaults applied once (so turning one back on sticks): "wineserver-off".
     pub defaults_applied: Vec<String>,
     /// Patches turned off, as "<target>/<file>" (target: "xmem" or a build's id).
@@ -125,6 +127,7 @@ impl Default for Config {
             xmem_off: vec![],
             defaults_applied: vec![],
             ps_xinput: false,
+            zrox: false,
             patches_off: vec![],
             prefix_wine: BTreeMap::new(),
             notes: BTreeMap::new(),
