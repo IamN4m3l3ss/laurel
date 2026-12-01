@@ -225,6 +225,11 @@ pub fn lsfg_status(l: &Laurel) -> (bool, String) {
     if !Path::new("/usr/lib/liblsfg-vk-layer.so").exists() {
         return (false, "lsfg-vk is not installed".into());
     }
+    // the check runs lsfg-vk-cli (lsfg-vk 2.0): without it every check failed as if the DLL were at fault
+    let cli = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("lsfg-vk-cli").is_file()));
+    if !cli {
+        return (false, "lsfg-vk-cli is missing (lsfg-vk 2.0 or newer)".into());
+    }
     if lossless_dll().is_none() {
         return (false, "needs Lossless Scaling (Steam)".into());
     }

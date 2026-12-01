@@ -1,6 +1,7 @@
 //! Laurel's colours and font from qtengine: its config names a KDE colour scheme (caelestia rewrites
-//! it from the wallpaper) and a font. Watched by modification time, so a new wallpaper recolours
-//! Laurel while it runs.
+//! it from the wallpaper) and a font. Without qtengine, from KDE Plasma's kdeglobals, where Plasma
+//! writes the active colour scheme (the same [Colors:*] sections) and the font ([General] font=).
+//! Watched by modification time, so a new wallpaper or scheme recolours Laurel while it runs.
 use crate::util::{self, read};
 use slint::Color;
 use std::collections::HashMap;
@@ -29,9 +30,38 @@ pub fn files() -> Vec<PathBuf> {
     v
 }
 
+fn kdeglobals() -> PathBuf {
+    util::config_dir().join("kdeglobals")
+}
+
+/// qtengine's colour scheme when it names one that exists, else kdeglobals when it holds colours.
 fn scheme_path() -> Option<PathBuf> {
-    let p = qtengine_config()["theme"]["colorScheme"].as_str()?.to_string();
-    Some(PathBuf::from(p.replacen('~', &util::home().display().to_string(), 1)))
+    if let Some(p) = qtengine_config()["theme"]["colorScheme"].as_str() {
+        let p = PathBuf::from(p.replacen('~', &util::home().display().to_string(), 1));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let k = kdeglobals();
+    read(&k).contains("[Colors:Window]").then_some(k)
+}
+
+/// A key's text in an INI-style file (KDE config), first match in the section.
+fn ini_value(text: &str, section: &str, key: &str) -> Option<String> {
+    let mut inside = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            inside = line == format!("[{section}]");
+        } else if inside {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim() == key {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn parse_color(v: &str) -> Option<Color> {
@@ -72,7 +102,11 @@ pub fn load() -> Scheme {
     let on_accent = get("Colors:Selection", "ForegroundNormal", Color::from_rgb_u8(0x42, 0x42, 0x14));
     let good = get("Colors:View", "ForegroundPositive", Color::from_rgb_u8(0x9d, 0xb3, 0x21));
     let warn = get("Colors:View", "ForegroundNeutral", Color::from_rgb_u8(0xc5, 0xa9, 0x00));
-    let family = qtengine_config()["theme"]["font"]["family"].as_str().unwrap_or("").to_string();
+    let mut family = qtengine_config()["theme"]["font"]["family"].as_str().unwrap_or("").to_string();
+    if family.is_empty() {
+        // Qt's font string: "Noto Sans,10,-1,5,400,..."
+        family = ini_value(&read(kdeglobals()), "General", "font").and_then(|f| f.split(',').next().map(|x| x.trim().to_string())).unwrap_or_default();
+    }
     // generic names are left to the system's default
     let font = if ["Sans Serif", "sans-serif", "Sans"].contains(&family.as_str()) { String::new() } else { family };
     Scheme { window, base, text, accent, on_accent, good, warn, font }
@@ -102,4 +136,16 @@ pub fn apply(t: &crate::Theme, s: &Scheme) {
 /// A fingerprint of the theme files: changes when either is rewritten.
 pub fn stamp() -> String {
     files().iter().map(|p| format!("{}:{}", p.display(), util::mtime(p))).collect::<Vec<_>>().join("|")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn kde_font_and_colours() {
+        let text = "[Colors:Window]\nBackgroundNormal=49,54,59\n\n[General]\nColorScheme=BreezeDark\nfont=Noto Sans,10,-1,5,400,0,0,0,0,0,0,0,0,0,0,1\n";
+        assert_eq!(ini_value(text, "General", "font").unwrap().split(',').next(), Some("Noto Sans"));
+        assert_eq!(ini_value(text, "Colors:Window", "font"), None);
+        assert_eq!(parse_color("49,54,59"), Some(Color::from_rgb_u8(49, 54, 59)));
+    }
 }
