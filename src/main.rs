@@ -1568,6 +1568,25 @@ fn tick(app: &App, st: &mut State) {
             if st.game_state == "idle" {
                 if let Some(b) = st.build() {
                     backend::count_native(&st.l, &b, false);
+                    // a start that failed at once (gamescope refusing an option, a missing file): said,
+                    // from the end of its log, instead of nothing
+                    if let Some(path) = st.log_path.clone().or_else(|| backend::latest_log(&st.l, &b)) {
+                        let text = util::read(&path);
+                        let tail: Vec<String> = text.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().map(|l| backend::strip_ansi(l)).collect();
+                        let end = regex::Regex::new(r"\[laurel\] exit (\d+) after (\d+) s").unwrap();
+                        if let Some(c) = tail.iter().rev().find_map(|l| end.captures(l)) {
+                            let (code, secs): (i32, u64) = (c[1].parse().unwrap_or(0), c[2].parse().unwrap_or(0));
+                            if code != 0 && secs < 30 {
+                                let why = advice::explain(&tail).unwrap_or_else(|| {
+                                    tail.iter().rev().find(|l| !l.starts_with("[laurel]") && !l.trim().is_empty()).cloned().unwrap_or_default()
+                                });
+                                st.note(&format!("game stopped at its start (exit {code}): {why}"));
+                                // (startup over: its progress line is not cleared over this)
+                                st.startup = false;
+                                st.flash(&format!("The game stopped at its start: {why}"), false);
+                            }
+                        }
+                    }
                 }
             }
             if st.game_state == "idle" && st.startup {

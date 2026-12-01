@@ -202,6 +202,10 @@ pub fn install_all<S: AsRef<str>>(programs: &[S]) -> String {
 pub fn explain(lines: &[String]) -> Option<String> {
     let text = lines.join("\n");
     let find = |re: &str| regex::Regex::new(re).unwrap().captures(&text).map(|c| c.get(1).map(|m| m.as_str().to_string()).unwrap_or_default());
+    // an old gamescope (Ubuntu's, Mint's) that does not know an option Laurel passed
+    if let Some(opt) = find(r"gamescope: unrecognized option '([^']+)'") {
+        return Some(format!("Your gamescope is too old for {opt}. Laurel leaves out the options it does not list, so this one was needed: update gamescope, or set Display to Borderless or Window."));
+    }
     // vkd3d-proton with MinGW headers older than it needs
     if text.contains("PATHCCH_NONE") && text.contains("undeclared") {
         let how = match manager() {
@@ -298,6 +302,7 @@ mod tests {
         let old = explain(&lines("../libs/vkd3d-common/platform.c:302:76: error: ‘PATHCCH_NONE’ undeclared (first use in this function)")).unwrap();
         assert!(old.starts_with("Your MinGW-w64 headers are older than 12"), "{old}");
         assert_eq!(mingw_headers_ok().is_some(), has("x86_64-w64-mingw32-gcc"));
+        assert!(explain(&lines("gamescope: unrecognized option '--foo'")).unwrap().contains("too old for --foo"));
         let first = explain(&lines("install first: clang-cl flex bison")).unwrap();
         assert!(first.contains("clang-cl, flex, bison"), "{first}");
         if manager().is_some_and(|(_, f)| f == "arch") {

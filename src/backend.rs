@@ -546,6 +546,27 @@ pub fn hud_config(level: &str, stats: &Path, logs: &Path, fg: u32, fsr: bool, up
     }
 }
 
+/// Whether the installed gamescope lists an option in its --help: an older one (Ubuntu's, Mint's)
+/// stops on one it does not know ("unrecognized option '--mangoapp'"). Its help is read once.
+fn gamescope_has(option: &str) -> bool {
+    static HELP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HELP.get_or_init(|| {
+        Command::new("gamescope")
+            .arg("--help")
+            .stdin(Stdio::null())
+            .output()
+            .map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+            .unwrap_or_default()
+    })
+    .split(|c: char| c.is_whitespace() || c == ',')
+    .any(|w| w == option)
+}
+
+/// --mangoapp needs a gamescope that has it (3.11 on) and MangoHud's mangoapp.
+fn gamescope_mangoapp() -> bool {
+    crate::advice::has("mangoapp") && gamescope_has("--mangoapp")
+}
+
 /// Starts the game detached (it outlives Laurel); output to a new log. (child, log)
 pub fn launch(l: &Laurel, b: &Build) -> std::io::Result<(Child, PathBuf)> {
     let cmd = command(l, b, "play").ok_or_else(|| std::io::Error::other("cannot play"))?;
@@ -565,9 +586,18 @@ pub fn launch(l: &Laurel, b: &Build) -> std::io::Result<(Child, PathBuf)> {
     }
     let (w, h) = b.gs_size.split_once('x').unwrap_or(("2560", "1440"));
     if b.display == "gamescope" {
-        let mut gs: Vec<String> = ["gamescope", "-W", w, "-H", h, "-w", w, "-h", h, "-r", &b.gs_refresh.max(30).to_string(), "-f", "--force-grab-cursor"].map(String::from).to_vec();
+        let mut gs: Vec<String> = ["gamescope", "-W", w, "-H", h, "-w", w, "-h", h, "-r", &b.gs_refresh.max(30).to_string(), "-f"].map(String::from).to_vec();
+        if gamescope_has("--force-grab-cursor") {
+            gs.push("--force-grab-cursor".into());
+        }
         if b.hud {
-            gs.push("--mangoapp".into());
+            if gamescope_mangoapp() {
+                gs.push("--mangoapp".into());
+            } else {
+                // an older gamescope (Ubuntu's, Mint's) has no --mangoapp, or MangoHud has no
+                // mangoapp: MangoHud's layer on the game inside it, as before --mangoapp
+                env.push(("MANGOHUD".into(), "1".into()));
+            }
         }
         gs.push("--".into());
         gs.extend(argv);
@@ -937,6 +967,18 @@ mod conf_tests {
         let fix = |t: &str| re.replace_all(t, |c: &regex::Captures| format!("{}={}", &c[1], sh_quote(c[2].trim()))).to_string();
         assert_eq!(fix("PROTON=/s/GE-Proton Latest\nGAME=/g\n"), "PROTON='/s/GE-Proton Latest'\nGAME=/g\n");
         assert_eq!(fix("PROTON='/s/a b'\nGAME=/g\nX=a b\n"), "PROTON='/s/a b'\nGAME=/g\nX=a b\n");
+    }
+}
+
+#[cfg(test)]
+mod gamescope_tests {
+    /// This PC's gamescope: its options are read from its help, as a word each.
+    #[test]
+    fn reads_options() {
+        if crate::advice::has("gamescope") {
+            assert!(super::gamescope_has("-W"));
+            assert!(!super::gamescope_has("--no-such-option"));
+        }
     }
 }
 
