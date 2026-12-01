@@ -24,7 +24,8 @@ Build, run and switch between game builds on Linux, on AMD or NVIDIA.
 - **Controllers:** one switch on the main screen makes DualSense and DualShock show up as the Xbox
   controller the game reads.
 - **Prefixes:** changing Wine or Proton moves to a prefix made with it and keeps the old one for
-  changing back. See every prefix with its size and Wine, and delete the ones you no longer need.
+  changing back. Run every build in one prefix, or each in its own. See every prefix with the builds
+  using it, its size and Wine, and delete the ones you no longer need.
 - **Switch manager:** every switch a build reads, grouped by area, with the description from the
   build's own code. A new build brings its own; your notes stay with the switch.
 - **Presets:** each build's own (from its launch scripts and preset files) and your own.

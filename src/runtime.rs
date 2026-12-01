@@ -175,9 +175,13 @@ pub fn stock_vkd3d() -> Option<PathBuf> {
 /// settings). A build with its own runtime gets none: its own parts and prefix are the point.
 pub fn xmem_part_pairs(l: &Laurel, b: &Build) -> Vec<String> {
     let mut p = vec![];
-    // a build with its own runtime: only the prefix chosen for it (its parts are its own)
-    if kind(l, b) == Kind::Own && !b.prefix.is_empty() {
-        p.push(format!("WINEPREFIX={}", b.prefix));
+    // a build with its own runtime: only the prefix it runs in when not its own (its parts are its
+    // own)
+    if kind(l, b) == Kind::Own {
+        let pre = prefix_for(l, b);
+        if pre != l.source(b).join("local/prefix") {
+            p.push(format!("WINEPREFIX={}", pre.display()));
+        }
     }
     if kind(l, b) != Kind::Xmem {
         return p;
@@ -263,7 +267,8 @@ pub fn wine_prefix_dir(l: &Laurel) -> PathBuf {
 /// its own (under prefixes/), not in use. xmem's own and prefixes elsewhere are left alone.
 pub fn deletable(l: &Laurel, p: &Path) -> Option<PathBuf> {
     let target = if p.file_name().is_some_and(|n| n == "pfx") { p.parent()?.to_path_buf() } else { p.to_path_buf() };
-    (target.starts_with(prefixes_dir(l)) && target != prefixes_dir(l) && !prefix(l).starts_with(&target)).then_some(target)
+    // and no build runs in it
+    (target.starts_with(prefixes_dir(l)) && target != prefixes_dir(l) && !prefix(l).starts_with(&target) && used_by(l, p).is_empty()).then_some(target)
 }
 
 /// xmem's runtime with Proton's own vkd3d-proton: a prefix of its own holds it.
@@ -279,17 +284,46 @@ pub fn prefix(l: &Laurel) -> PathBuf {
     }
 }
 
+/// The prefix builds on xmem run in.
+fn xmem_prefix(l: &Laurel) -> PathBuf {
+    if l.cfg.xmem_off.iter().any(|x| x == "vkd3d") {
+        stock_prefix(l)
+    } else if !l.cfg.prefix.is_empty() {
+        PathBuf::from(&l.cfg.prefix)
+    } else {
+        l.xmem().join("local/prefix")
+    }
+}
+
+/// A build with its own runtime whose vkd3d-proton is xmem's (its DLLs are what a prefix holds of a
+/// runtime): it can run in xmem's prefix.
+pub fn vkd3d_as_xmem(l: &Laurel, b: &Build) -> bool {
+    let vkd3d = |root: &Path| runtime_patches(root).into_iter().filter(|(n, _)| n.starts_with("vkd3d")).collect::<Vec<_>>();
+    vkd3d(&l.source(b)) == vkd3d(&l.xmem())
+}
+
+/// The build runs in the one prefix all builds share (the switch on, and it can).
+pub fn uses_shared(l: &Laurel, b: &Build) -> bool {
+    l.cfg.shared_prefix && kind(l, b) == Kind::Own && vkd3d_as_xmem(l, b)
+}
+
+/// The builds that run in a prefix (by name).
+pub fn used_by(l: &Laurel, p: &Path) -> Vec<String> {
+    let real = |x: &Path| std::fs::canonicalize(x).unwrap_or(x.to_path_buf());
+    let p = real(p);
+    l.cfg.builds.iter().filter(|b| fits(l, b) && real(&prefix_for(l, b)) == p).map(|b| b.name.clone()).collect()
+}
+
 /// The prefix a build runs in: Proton's for the plain path, the build's own runtime's (with its own
 /// vkd3d-proton) for its own, else the one chosen for xmem.
 pub fn prefix_for(l: &Laurel, b: &Build) -> PathBuf {
     match kind(l, b) {
         Kind::Plain if !l.cfg.nv_prefix.is_empty() => PathBuf::from(&l.cfg.nv_prefix),
         Kind::Plain => plain_default(l),
+        Kind::Own if uses_shared(l, b) => xmem_prefix(l),
         Kind::Own if !b.prefix.is_empty() => PathBuf::from(&b.prefix),
         Kind::Own => l.source(b).join("local/prefix"),
-        Kind::Xmem if l.cfg.xmem_off.iter().any(|x| x == "vkd3d") => stock_prefix(l),
-        Kind::Xmem if !l.cfg.prefix.is_empty() => PathBuf::from(&l.cfg.prefix),
-        Kind::Xmem => l.xmem().join("local/prefix"),
+        Kind::Xmem => xmem_prefix(l),
     }
 }
 
@@ -1103,6 +1137,15 @@ mod tests {
         chosen.prefix = dir.join("prefixes/other").display().to_string();
         assert_eq!(prefix_for(&l, &chosen), dir.join("prefixes/other"));
         assert_eq!(xmem_part_pairs(&l, &chosen), vec![format!("WINEPREFIX={}", chosen.prefix)]);
+        // all builds in one prefix: a fork with xmem's vkd3d-proton joins xmem's; one whose
+        // vkd3d-proton differs keeps its own
+        l.cfg.shared_prefix = true;
+        l.cfg.xmem_off.clear();
+        assert_eq!(prefix_for(&l, &b("own", "")), dir.join("xmem/local/prefix"));
+        std::fs::write(dir.join("own/patches/vkd3d.patch"), "different").unwrap();
+        assert_eq!(prefix_for(&l, &b("own", "")), dir.join("own/local/prefix"));
+        std::fs::remove_file(dir.join("own/patches/vkd3d.patch")).unwrap();
+        l.cfg.shared_prefix = false;
         // its list offers its own and xmem's
         l.cfg.builds = vec![b("own", "")];
         l.cfg.current = "own".into();

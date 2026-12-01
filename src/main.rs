@@ -652,32 +652,56 @@ fn runtime_groups(st: &mut State) -> Vec<Group> {
     let mut p = opt("r:prefix", "Prefix", util::tilde(&cur), 1);
     p.choices = model(list.iter().map(|(n, _)| ss(n)).collect());
     p.index = list.iter().position(|(_, path)| *path == cur).unwrap_or(0) as i32;
+    let mut shared = opt("r:sharedprefix", "All builds in one prefix", "xmem's; a fork whose vkd3d-proton differs keeps its own".into(), 0);
+    shared.on = l.cfg.shared_prefix;
     let mut new = opt("r:newprefix", "New prefix", if plain { "a fresh one; Proton fills it at the next start".into() } else { "a fresh one with xmem's Wine and DLLs, to try".into() }, 3);
     new.action = ss("New prefix");
     let mut open = opt("r:openprefix", "Open the prefix", String::new(), 3);
     open.action = ss("Open");
-    groups.push(Group { title: ss("PREFIX"), note: ss(""), opts: model(vec![p, new, open]) });
+    let prefix_rows = if plain { vec![p, new, open] } else { vec![p, shared, new, open] };
+    groups.push(Group { title: ss("PREFIX"), note: ss(""), opts: model(prefix_rows) });
 
-    // every prefix, with what it holds and the Wine it was made with; Laurel's own can go
+    // every prefix: whose it is, which builds run in it, its size and Wine; Laurel's own that no
+    // build uses can go
     let mut rows = vec![];
     st.prefix_rows.clear();
-    for (name, path) in &list {
+    for (_, path) in &list {
         let size = *st.prefix_sizes.entry(path.clone()).or_insert_with(|| util::dir_size(path));
-        let wine = st.l.cfg.prefix_wine.get(&path.display().to_string()).map(|w| format!(" · made with {w}")).unwrap_or_default();
+        let wine = st.l.cfg.prefix_wine.get(&path.display().to_string()).cloned();
+        let users = runtime::used_by(&st.l, path);
+        let laurels = path.starts_with(runtime::prefixes_dir(&st.l));
+        let own_of = st.l.cfg.builds.iter().find(|b| b.kind == "repo" && *path == st.l.source(b).join("local/prefix")).map(|b| b.name.clone());
+        let name = if *path == st.l.xmem().join("local/prefix") {
+            "xmem's own".to_string()
+        } else if let Some(n) = own_of {
+            format!("{n}'s own")
+        } else if laurels {
+            format!("{} (made by Laurel)", wine.clone().unwrap_or_else(|| path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()))
+        } else {
+            format!("{} (not Laurel's)", util::tilde(path))
+        };
         let i = st.prefix_rows.len();
         st.prefix_rows.push(path.clone());
-        let in_use = *path == cur;
+        let mut note = vec![if users.is_empty() { "used by no build".to_string() } else { format!("used by {}", users.join(", ")) }, util::human(size)];
+        if let Some(w) = &wine {
+            note.push(w.clone());
+        }
+        if laurels || *path == st.l.xmem().join("local/prefix") {
+            note.push(util::tilde(path));
+        }
         let can = runtime::deletable(&st.l, path).is_some();
-        let mut o = opt(&format!("r:delprefix:{i}"), name, format!("{} · {}{wine}", util::tilde(path), util::human(size)), if can { 3 } else { 4 });
+        let mut o = opt(&format!("r:delprefix:{i}"), &name, note.join(" · "), if can { 3 } else { 4 });
         o.action = ss("Delete");
-        o.chip = ss(if in_use { "in use" } else { "kept" });
-        o.on = true;
+        // a runtime's own (xmem's, a build's) is kept too: its setup made it
+        let runtimes = *path == st.l.xmem().join("local/prefix") || st.l.cfg.builds.iter().any(|b| b.kind == "repo" && *path == st.l.source(b).join("local/prefix"));
+        o.chip = ss(if !users.is_empty() { "in use" } else if laurels || runtimes { "kept" } else { "left alone" });
+        o.on = !users.is_empty();
         rows.push(o);
     }
     let l = &st.l;
     groups.push(Group {
         title: ss("PREFIXES"),
-        note: ss("Changing Wine or Proton moves to a prefix made with it (made the first time) and keeps this one: changing back returns to it. Only Laurel's own can be deleted here."),
+        note: ss("A Wine or Proton change makes a prefix for it and keeps the old one, to switch back. Laurel's own that no build uses can be deleted."),
         opts: model(rows),
     });
 
@@ -1858,6 +1882,12 @@ fn wire(app: &App, s: &S) {
     });
     cb!(on_opt_toggled, |st, app, id: SharedString, v: bool| {
         st.note(&format!("ui: {id} set to {v}"));
+        if id.as_str() == "r:sharedprefix" {
+            st.l.cfg.shared_prefix = v;
+            st.l.save();
+            st.prefix_sizes.clear();
+            st.flash(if v { "Builds share xmem's prefix (a fork with its own vkd3d-proton keeps its own)" } else { "Builds use their own prefixes again" }, true);
+        }
         if id.as_str() == "r:zrox" {
             st.l.cfg.zrox = v;
             st.l.save();
@@ -1942,7 +1972,7 @@ fn wire(app: &App, s: &S) {
                 if let Some((_, p)) = runtime::list(&st.l).get(i as usize).cloned() {
                     if runtime::plain(&st.l) {
                         st.l.cfg.nv_prefix = p.display().to_string();
-                    } else if runtime::kind_cur(&st.l) == runtime::Kind::Own {
+                    } else if runtime::kind_cur(&st.l) == runtime::Kind::Own && !st.build().is_some_and(|b| runtime::uses_shared(&st.l, &b)) {
                         // the build's own choice (its runtime's own prefix: none)
                         if let Some(b) = st.build() {
                             let own = st.l.source(&b).join("local/prefix");
