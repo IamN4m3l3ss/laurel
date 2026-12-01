@@ -22,6 +22,9 @@ pub const SHARED_CACHE: &str = "shared";
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Build {
+    /// What it runs on: "" (decided from what the build brings), "xmem", "own" (its own run.sh and
+    /// patches) or "proton" (a plain Proton, no xmem).
+    pub runtime: String,
     pub id: String,
     pub name: String,
     /// "xmem": the runtime's own build; "repo": another repo's, run on the runtime.
@@ -45,6 +48,7 @@ impl Default for Build {
     fn default() -> Self {
         Build {
             id: String::new(),
+            runtime: String::new(),
             name: String::new(),
             kind: "repo".into(),
             source: String::new(),
@@ -82,8 +86,15 @@ pub struct Config {
     pub prefix: String,
     pub nv_prefix: String,
     pub nv_proton: String,
+    /// AMD: "" (xmem) or "proton": builds on their own on a plain Proton, as on NVIDIA.
+    pub amd_runtime: String,
+    /// xmem's parts turned off: "radv", "vkd3d", "wineserver".
+    pub xmem_off: Vec<String>,
     /// Patches turned off, as "<target>/<file>" (target: "xmem" or a build's id).
     pub patches_off: Vec<String>,
+    /// The Wine (or Proton) each prefix was made with, by path: a Wine change goes to a prefix of its
+    /// own, and back to the old one when changed back.
+    pub prefix_wine: BTreeMap<String, String>,
     /// Your notes on switches, shared by every build that reads them.
     pub notes: BTreeMap<String, String>,
 }
@@ -103,7 +114,10 @@ impl Default for Config {
             prefix: String::new(),
             nv_prefix: String::new(),
             nv_proton: String::new(),
+            amd_runtime: String::new(),
+            xmem_off: vec![],
             patches_off: vec![],
+            prefix_wine: BTreeMap::new(),
             notes: BTreeMap::new(),
         }
     }

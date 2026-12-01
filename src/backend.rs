@@ -67,17 +67,27 @@ pub fn native_dir(l: &Laurel, b: &Build) -> Option<PathBuf> {
         .max_by(|a, b| util::mtime(a).partial_cmp(&util::mtime(b)).unwrap())
 }
 
-/// (pipelines known, made ahead, book bytes)
+/// The native pipelines folder this build made: its name holds a fingerprint of the build's translator
+/// and the driver, so every build (and driver) has its own beside the others in the shared cache.
+fn own_native_dir(l: &Laurel, b: &Build) -> Option<PathBuf> {
+    let name = meta(l, b)["native_dir"].as_str()?.to_string();
+    let d = l.cache(b).join("pipelines").join(name);
+    d.is_dir().then_some(d)
+}
+
+/// (pipelines known, made ahead, book bytes). Made ahead counts only the build's own folder: a new
+/// build is not credited with another's.
 pub fn pipelines(l: &Laurel, b: &Build) -> (u64, u64, u64) {
     let m = meta(l, b);
     let book = std::fs::metadata(l.cache(b).join("pipelines/known-pipelines.bin")).map(|m| m.len()).unwrap_or(0);
-    let nd = native_dir(l, b).map(|d| d.file_name().unwrap().to_string_lossy().to_string());
-    let made = if m["native_dir"].as_str().map(String::from) == nd || m["native_dir"].is_null() { m["pipelines_on_disk"].as_u64().unwrap_or(0) } else { 0 };
+    let made = if own_native_dir(l, b).is_some() { m["pipelines_on_disk"].as_u64().unwrap_or(0) } else { 0 };
     (m["pipelines_known"].as_u64().unwrap_or(0), made, book)
 }
 
-pub fn count_native(l: &Laurel, b: &Build) {
-    let Some(d) = native_dir(l, b) else { return };
+/// Counts the build's own folder; `just_ran`: the build has just made pipelines, so the newest folder
+/// is its own (how a build's folder is first found).
+pub fn count_native(l: &Laurel, b: &Build, just_ran: bool) {
+    let Some(d) = own_native_dir(l, b).or_else(|| if just_ran { native_dir(l, b) } else { None }) else { return };
     let mut n = 0u64;
     for sub in std::fs::read_dir(&d).into_iter().flatten().flatten() {
         n += std::fs::read_dir(sub.path()).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".pso")).count() as u64;
@@ -108,9 +118,10 @@ pub fn protons() -> Vec<PathBuf> {
     out
 }
 
-/// After the runtime was downloaded: a run.conf, with the system's Wine when there is one.
-pub fn first_conf(l: &Laurel) {
-    let path = l.xmem().join("run.conf");
+/// After a runtime was downloaded (xmem's, or a build's own before its setup): a run.conf, with the
+/// system's Wine when there is one.
+pub fn first_conf(l: &Laurel, root: &Path) {
+    let path = root.join("run.conf");
     if path.exists() {
         return;
     }
@@ -124,8 +135,9 @@ pub fn first_conf(l: &Laurel) {
     let _ = std::fs::write(path, text);
 }
 
+/// The current build's runtime's run.conf (xmem's, or its own).
 pub fn run_conf(l: &Laurel) -> String {
-    read(l.xmem().join("run.conf"))
+    read(runtime::rt(l).join("run.conf"))
 }
 
 /// run.conf is sourced by bash: a value is written in single quotes when it needs them.
@@ -153,7 +165,7 @@ pub fn conf_value(conf: &str, key: &str) -> Option<String> {
 /// Earlier Laurels wrote GAME and PROTON unquoted: a path with a space then ran its last word as
 /// a command ("Latest: command not found") and the setting was lost. Quotes such lines.
 pub fn repair_conf(l: &Laurel) {
-    let path = l.xmem().join("run.conf");
+    let path = runtime::rt(l).join("run.conf");
     let text = read(&path);
     let re = regex::Regex::new(r"(?m)^(GAME|PROTON)=([^'\x22\n]*[ \t][^\n]*?)[ \t]*$").unwrap();
     let fixed = re.replace_all(&text, |c: &regex::Captures| format!("{}={}", &c[1], sh_quote(c[2].trim()))).to_string();
@@ -163,7 +175,11 @@ pub fn repair_conf(l: &Laurel) {
 }
 
 pub fn set_conf(l: &Laurel, key: &str, value: Option<&str>) {
-    let path = l.xmem().join("run.conf");
+    set_conf_at(&runtime::rt(l), key, value)
+}
+
+pub fn set_conf_at(root: &Path, key: &str, value: Option<&str>) {
+    let path = root.join("run.conf");
     let text = read(&path);
     let re = regex::Regex::new(&format!(r"(?m)^{key}=.*\n?")).unwrap();
     let mut text = re.replace_all(&text, "").to_string();
@@ -176,8 +192,14 @@ pub fn set_conf(l: &Laurel, key: &str, value: Option<&str>) {
     let _ = std::fs::write(path, text);
 }
 
+/// xmem is set up (also how an AMD setup from before the card choice is recognised).
 pub fn runtime_built(l: &Laurel) -> bool {
-    l.xmem().join("deps/mesa-inst/share/vulkan/icd.d/radeon_icd.x86_64.json").exists() && l.xmem().join("local/prefix/system.reg").exists()
+    built_at(&l.xmem())
+}
+
+/// A runtime (xmem's or a build's own) is set up: its patched RADV and its prefix.
+pub fn built_at(root: &Path) -> bool {
+    root.join("deps/mesa-inst/share/vulkan/icd.d/radeon_icd.x86_64.json").exists() && root.join("local/prefix/system.reg").exists()
 }
 
 pub fn system_wine() -> String {
@@ -185,7 +207,7 @@ pub fn system_wine() -> String {
 }
 
 pub fn fsr4_ready(l: &Laurel) -> bool {
-    l.xmem().join("deps/fsr4/amd_fidelityfx_upscaler_dx12.dll").exists()
+    runtime::rt(l).join("deps/fsr4/amd_fidelityfx_upscaler_dx12.dll").exists()
 }
 
 pub fn is_git(l: &Laurel) -> bool {
@@ -266,10 +288,8 @@ pub fn vars(b: &Build) -> Vec<(String, String)> {
 fn pairs(l: &Laurel, b: &Build) -> Vec<String> {
     // first, so a VICTORY_CACHE_DIR among the build's own values still wins
     let mut p = vec![format!("VICTORY_CACHE_DIR={}", win(l.cache(b)))];
-    // a prefix chosen in Runtime: run.sh exports what it is given after its own settings
-    if !l.cfg.prefix.is_empty() {
-        p.push(format!("WINEPREFIX={}", l.cfg.prefix));
-    }
+    // the prefix chosen and xmem's parts turned off (run.sh exports these after its own settings)
+    p.extend(runtime::xmem_part_pairs(l, b));
     p.extend(vars(b).into_iter().map(|(k, v)| format!("{k}={v}")));
     p.push(format!("VICTORY_DATA_DIR={}", win(l.saves(b))));
     p
@@ -289,10 +309,12 @@ fn fg_pairs(l: &Laurel, b: &Build) -> Vec<String> {
 }
 
 pub fn command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
-    if runtime::nvidia(l) && matches!(mode, "shaders" | "warm" | "play") {
+    let kind = runtime::kind(l, b);
+    if kind == runtime::Kind::Plain && matches!(mode, "shaders" | "warm" | "play") {
         return runtime::nv_command(l, b, mode);
     }
-    let x = l.xmem();
+    // setup, fsr4, shaders, warm and play: in the build's runtime (xmem's, or its own)
+    let x = if matches!(mode, "update") { l.xmem() } else { runtime::root(l, b) };
     repair_conf(l);
     let _ = std::fs::create_dir_all(l.cache(b));
     let s = |v: &str| v.to_string();
@@ -433,13 +455,13 @@ pub fn launch(l: &Laurel, b: &Build) -> std::io::Result<(Child, PathBuf)> {
 }
 
 pub fn stop(l: &Laurel) {
-    if runtime::nvidia(l) {
+    if runtime::plain(l) {
         runtime::nv_stop(l);
         return;
     }
     let _ = Command::new("bash")
         .args(["-c", r#"source "$1/env.sh" >/dev/null 2>&1; export WINEPREFIX="$2"; "$WINESERVER_BIN" -k"#, "laurel"])
-        .arg(l.xmem())
+        .arg(runtime::rt(l))
         .arg(runtime::prefix(l))
         .status();
 }
@@ -562,18 +584,36 @@ pub struct CheckRow {
 }
 
 pub fn checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
-    if runtime::nvidia(l) {
+    let kind = runtime::kind(l, b);
+    if kind == runtime::Kind::Plain {
         return nv_checks(l, b);
     }
+    let own = kind == runtime::Kind::Own;
     let row = |key: &str, ok: bool, title: &str, detail: String, action: &str| CheckRow { key: key.into(), ok, title: title.into(), detail, action: action.into() };
     let mut out = vec![];
-    let x = l.xmem();
+    let x = runtime::root(l, b);
     if !x.join("run.sh").exists() {
         out.push(row("runtime", false, "Runtime", format!("no xmem at {}", util::tilde(&x)), "Get xmem"));
         return out;
     }
-    let built = runtime_built(l);
-    out.push(row("runtime", built, "Runtime", if built { "xmem: patched RADV, vkd3d-proton, prefix".into() } else { "xmem is not set up yet".into() }, if built { "" } else { "Set up" }));
+    let built = built_at(&x);
+    // xmem's parts in use; those turned off (Runtime) are named
+    let off: Vec<&str> = [("radv", "RADV"), ("vkd3d", "vkd3d-proton"), ("wineserver", "wineserver")].into_iter().filter(|(k, _)| !runtime::xmem_part(l, k)).map(|(_, n)| n).collect();
+    let radv_missing = off.contains(&"RADV") && runtime::system_radv().is_none();
+    let detail = if own && !built {
+        "its own runtime (its patches) is not set up yet".to_string()
+    } else if own {
+        "its own runtime: RADV, vkd3d-proton and Wine with its patches".into()
+    } else if !built {
+        "xmem is not set up yet".to_string()
+    } else if radv_missing {
+        "xmem's RADV is off, but no system RADV (vulkan-radeon) is installed".into()
+    } else if off.is_empty() {
+        "xmem: patched RADV, vkd3d-proton, prefix".into()
+    } else {
+        format!("xmem · stock {} (Runtime)", off.join(", "))
+    };
+    out.push(row("runtime", built && !radv_missing, "Runtime", detail, if built { "" } else { "Set up" }));
     let conf = run_conf(l);
     if conf.lines().any(|line| line.trim() == "USE_SYSTEM_WINE=1") {
         let ver = system_wine();
@@ -584,10 +624,12 @@ pub fn checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
         let server = read(x.join("deps/wineserver/version")).trim().to_string();
         let (ok, detail) = if ver.is_empty() {
             (false, "no wine found".to_string())
+        } else if !runtime::xmem_part(l, "wineserver") {
+            (true, format!("{ver} with its own wineserver (xmem's is off)"))
         } else if !built {
             (true, format!("{ver} with its own wineserver (xmem's patch is not used for this Wine)"))
         } else if server == ver {
-            (true, format!("{ver} with xmem's wineserver"))
+            (true, format!("{ver} with {} wineserver", if own { "its own" } else { "xmem's" }))
         } else {
             (false, format!("{ver}: xmem's wineserver is for {}", if server.is_empty() { "an unknown Wine" } else { &server }))
         };
@@ -598,7 +640,7 @@ pub fn checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
     }
     let pre = runtime::prefix(l);
     let pok = runtime::prefix_ready(l);
-    out.push(row("prefix", pok, "Prefix", if pok { util::tilde(&pre) } else { format!("{}: not made or without xmem's DLLs", util::tilde(&pre)) }, if pok { "" } else { "Make" }));
+    out.push(row("prefix", pok, "Prefix", if pok { util::tilde(&pre) } else { format!("{}: not made or without its DLLs", util::tilde(&pre)) }, if pok { "" } else { "Make" }));
     game_and_build(l, b, &mut out);
     out
 }
@@ -637,21 +679,23 @@ fn game_and_build(l: &Laurel, b: &Build, out: &mut Vec<CheckRow>) {
     out.push(row("warm", made > 0 || book == 0, "Pipelines", detail, if book > 0 { "Warm" } else { "" }));
 }
 
-/// NVIDIA: no xmem. Proton, the launcher, the shader compiler, then what every build has.
+/// No xmem (NVIDIA, or AMD with Proton only): Proton, the launcher, the shader compiler, then what
+/// every build has.
 fn nv_checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
     let row = |key: &str, ok: bool, title: &str, detail: String, action: &str| CheckRow { key: key.into(), ok, title: title.into(), detail, action: action.into() };
     let mut out = vec![];
+    // one row for Proton and how it is started (the panel has room for seven)
+    let umu = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("umu-run").is_file()));
+    let via = if umu { "umu-run" } else { "proton run (umu-launcher is the usual way)" };
     match runtime::nv_proton(l) {
-        Some(p) if runtime::cachyos(&p) => out.push(row("proton", false, "Proton", format!("{}: crashed in NVIDIA's shader compiler before; Proton Experimental is safer (Runtime)", p.file_name().unwrap_or_default().to_string_lossy()), "")),
-        Some(p) => out.push(row("proton", true, "Proton", p.file_name().unwrap_or_default().to_string_lossy().to_string(), "")),
+        Some(p) if runtime::nvidia(l) && runtime::cachyos(&p) => out.push(row("proton", false, "Proton", format!("{}: crashed in NVIDIA's shader compiler before; Proton Experimental is safer (Runtime)", p.file_name().unwrap_or_default().to_string_lossy()), "")),
+        Some(p) => out.push(row("proton", true, "Proton", format!("{} · {via}", p.file_name().unwrap_or_default().to_string_lossy()), "")),
         None => out.push(row("proton", false, "Proton", "none installed: install Proton Experimental in Steam".into(), "")),
     }
-    let umu = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("umu-run").is_file()));
-    out.push(row("launcher", true, "Launcher", if umu { "umu-run".into() } else { "proton run (umu-launcher is the usual way)".into() }, ""));
     let dxc = runtime::dxc_ready(l);
     out.push(row("dxc", dxc, "Compiler", if dxc { "DirectX shader compiler in place".into() } else { "the DirectX shader compiler is needed".into() }, if dxc { "" } else { "Get" }));
     out.push(row("prefix", true, "Prefix", util::tilde(runtime::prefix(l)), ""));
-    if !runtime::fits(l, b) {
+    if runtime::nvidia(l) && !runtime::fits(l, b) {
         out.push(row("nvbuild", false, "Build", "no NVIDIA build yet".into(), "Get one"));
         return out;
     }

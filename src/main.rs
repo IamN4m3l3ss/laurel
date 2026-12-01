@@ -36,6 +36,7 @@ enum Async {
     Leftovers(Vec<cleanup::Leftover>),
     Removed(String, Result<(), String>),
     PatchFile(PathBuf),
+    PrefixRemoved(String, Result<(), String>),
 }
 
 struct State {
@@ -79,6 +80,9 @@ struct State {
     patch_rows: Vec<(String, String)>,
     /// Where an added patch goes (the picker answers later).
     patch_target: String,
+    /// The prefix manager's rows (path by row) and sizes (counted once per opening of Runtime).
+    prefix_rows: Vec<PathBuf>,
+    prefix_sizes: HashMap<PathBuf, u64>,
 }
 
 type S = Rc<RefCell<State>>;
@@ -178,7 +182,7 @@ fn opt_row(st: &mut State, d: &options::Def, b: &Build, cat: &Catalog) -> Option
         }
         return None;
     }
-    if !options::readable(d, cat) || (d.id == "VICTORY_FSR_4K" && runtime::nvidia(l)) {
+    if !options::readable(d, cat) || (d.id == "VICTORY_FSR_4K" && runtime::plain(l)) {
         return None;
     }
     if d.id == "VICTORY_FSR_4K" && !backend::fsr4_ready(l) {
@@ -358,9 +362,39 @@ fn opt(id: &str, label: &str, note: String, kind: i32) -> Opt {
 }
 
 /// The Runtime panel: the card, Wine or Proton, the prefix, patches, and xmem or the shader compiler.
+/// What a build can run on: (Build.runtime value, label). Auto first, saying what it picked.
+fn build_runtimes(l: &Laurel, b: &Build) -> Vec<(&'static str, String)> {
+    let (auto, _) = runtime::auto(l, b);
+    let mut v = vec![("", format!("Auto · {}", kind_label(auto))), ("xmem", "xmem".to_string())];
+    if b.kind == "repo" && runtime::has_own(&l.source(b)) {
+        v.push(("own", "Its own runtime".into()));
+    }
+    v.push(("proton", "Proton only".into()));
+    v
+}
+
+fn kind_label(k: runtime::Kind) -> &'static str {
+    match k {
+        runtime::Kind::Xmem => "xmem",
+        runtime::Kind::Own => "its own",
+        runtime::Kind::Plain => "Proton",
+    }
+}
+
+fn runtime_note(l: &Laurel, b: &Build) -> String {
+    let (_, why) = runtime::auto(l, b);
+    match (b.runtime.as_str(), runtime::kind(l, b)) {
+        ("", _) => format!("auto: {why}"),
+        (_, runtime::Kind::Own) => "its own run.sh, set up with its own patches".into(),
+        (_, runtime::Kind::Xmem) => "xmem's runtime (its parts below)".into(),
+        (_, runtime::Kind::Plain) => "a plain Proton: entirely on its own".into(),
+    }
+}
+
 fn runtime_groups(st: &mut State) -> Vec<Group> {
     let l = &st.l;
     let nv = runtime::nvidia(l);
+    let plain = runtime::plain(l);
     let mut groups = vec![];
     let found = runtime::detect();
     let mut gpu = opt("r:gpu", "Graphics card", format!("found here: {}. Changing it needs Set up again.", if found.is_empty() { "none".into() } else { found.join(", ") }), 1);
@@ -368,10 +402,38 @@ fn runtime_groups(st: &mut State) -> Vec<Group> {
     gpu.index = if nv { 1 } else { 0 };
     groups.push(Group { title: ss("GRAPHICS CARD"), note: ss(""), opts: model(vec![gpu]) });
 
+    // AMD: per build, what it runs on (decided from what it brings, unless set); xmem part by part
+    if !nv {
+        let mut rows = vec![];
+        if let Some(b) = st.build() {
+            let choices = build_runtimes(l, &b);
+            let mut this = opt("r:buildruntime", &format!("{} runs on", b.name), runtime_note(l, &b), 1);
+            this.choices = model(choices.iter().map(|(_, label)| ss(label)).collect());
+            this.index = choices.iter().position(|(v, _)| *v == b.runtime).unwrap_or(0) as i32;
+            rows.push(this);
+        }
+        let mut how = opt("r:amdruntime", "Windows builds run on", "builds without a runtime of their own, when set to Auto".into(), 1);
+        how.choices = model(vec![ss("xmem"), ss("Proton only")]);
+        how.index = if l.cfg.amd_runtime == "proton" { 1 } else { 0 };
+        rows.push(how);
+        if runtime::kind_cur(l) == runtime::Kind::Xmem {
+            for (key, label, off) in [
+                ("radv", "Patched RADV", if runtime::system_radv().is_some() { "off: the system's RADV" } else { "off needs the system's RADV (vulkan-radeon)" }),
+                ("vkd3d", "Patched vkd3d-proton", if runtime::stock_vkd3d().is_some() { "off: Proton's own, in a prefix of its own" } else { "off needs a Proton with vkd3d-proton" }),
+                ("wineserver", "Patched wineserver", "off: Wine's own (it is only used with System Wine)"),
+            ] {
+                let mut t = opt(&format!("r:part:{key}"), label, off.into(), 0);
+                t.on = runtime::xmem_part(l, key);
+                rows.push(t);
+            }
+        }
+        groups.push(Group { title: ss("RUNTIME"), note: ss(""), opts: model(rows) });
+    }
+
     let protons = backend::protons();
-    let wine = if nv {
+    let wine = if plain {
         let cur = runtime::nv_proton(l);
-        let mut w = opt("r:nvproton", "Proton", if cur.as_ref().is_some_and(|p| runtime::cachyos(p)) { "proton-cachyos crashed in NVIDIA's shader compiler before: Proton Experimental is safer".into() } else { "for every NVIDIA build".into() }, 1);
+        let mut w = opt("r:nvproton", "Proton", if nv && cur.as_ref().is_some_and(|p| runtime::cachyos(p)) { "proton-cachyos crashed in NVIDIA's shader compiler before: Proton Experimental is safer".into() } else { "for every build".into() }, 1);
         w.choices = model(protons.iter().map(|p| ss(p.file_name().unwrap_or_default().to_string_lossy())).collect());
         w.index = cur.and_then(|c| protons.iter().position(|p| *p == c)).unwrap_or(0) as i32;
         w
@@ -399,16 +461,39 @@ fn runtime_groups(st: &mut State) -> Vec<Group> {
     let mut p = opt("r:prefix", "Prefix", util::tilde(&cur), 1);
     p.choices = model(list.iter().map(|(n, _)| ss(n)).collect());
     p.index = list.iter().position(|(_, path)| *path == cur).unwrap_or(0) as i32;
-    let mut new = opt("r:newprefix", "New prefix", if nv { "a fresh one; Proton fills it at the next start".into() } else { "a fresh one with xmem's Wine and DLLs, to try".into() }, 3);
+    let mut new = opt("r:newprefix", "New prefix", if plain { "a fresh one; Proton fills it at the next start".into() } else { "a fresh one with xmem's Wine and DLLs, to try".into() }, 3);
     new.action = ss("New prefix");
     let mut open = opt("r:openprefix", "Open the prefix", String::new(), 3);
     open.action = ss("Open");
     groups.push(Group { title: ss("PREFIX"), note: ss(""), opts: model(vec![p, new, open]) });
 
+    // every prefix, with what it holds and the Wine it was made with; Laurel's own can go
+    let mut rows = vec![];
+    st.prefix_rows.clear();
+    for (name, path) in &list {
+        let size = *st.prefix_sizes.entry(path.clone()).or_insert_with(|| util::dir_size(path));
+        let wine = st.l.cfg.prefix_wine.get(&path.display().to_string()).map(|w| format!(" · made with {w}")).unwrap_or_default();
+        let i = st.prefix_rows.len();
+        st.prefix_rows.push(path.clone());
+        let in_use = *path == cur;
+        let can = runtime::deletable(&st.l, path).is_some();
+        let mut o = opt(&format!("r:delprefix:{i}"), name, format!("{} · {}{wine}", util::tilde(path), util::human(size)), if can { 3 } else { 4 });
+        o.action = ss("Delete");
+        o.chip = ss(if in_use { "in use" } else { "kept" });
+        o.on = true;
+        rows.push(o);
+    }
+    let l = &st.l;
+    groups.push(Group {
+        title: ss("PREFIXES"),
+        note: ss("Changing Wine or Proton moves to a prefix made with it (made the first time) and keeps this one: changing back returns to it. Only Laurel's own can be deleted here."),
+        opts: model(rows),
+    });
+
     // patches: xmem's (AMD), and the current build's
     st.patch_rows.clear();
     let mut targets: Vec<(String, String)> = vec![];
-    if !nv {
+    if runtime::kind_cur(l) == runtime::Kind::Xmem {
         targets.push(("xmem".into(), "xmem".into()));
     }
     if let Some(b) = st.build().filter(|b| b.kind == "repo") {
@@ -437,7 +522,7 @@ fn runtime_groups(st: &mut State) -> Vec<Group> {
     }
 
     let l = &st.l;
-    if nv {
+    if plain {
         let mut d = opt("r:dxc", "DirectX shader compiler", if runtime::dxc_ready(l) { util::tilde(runtime::dxc_dir(l)) } else { "needed by NVIDIA builds".into() }, if runtime::dxc_ready(l) { 4 } else { 3 });
         d.action = ss("Get");
         d.chip = ss("in place");
@@ -446,9 +531,30 @@ fn runtime_groups(st: &mut State) -> Vec<Group> {
     } else {
         let mut x = opt("r:xmem", "xmem", if backend::is_git(l) { "updates from GitHub".into() } else { "not connected to GitHub yet: Update (Status) connects it".into() }, 5);
         x.text = ss(util::tilde(l.xmem()));
-        groups.push(Group { title: ss("RUNTIME"), note: ss(""), opts: model(vec![x]) });
+        groups.push(Group { title: ss("XMEM"), note: ss(""), opts: model(vec![x]) });
     }
     groups
+}
+
+/// Log lines broken to `cols` characters, at a space where there is one.
+fn wrap_log<'a>(lines: impl Iterator<Item = &'a String>, cols: usize) -> String {
+    let mut out = String::new();
+    for line in lines {
+        let mut rest: Vec<char> = line.chars().collect();
+        loop {
+            if rest.len() <= cols {
+                out.extend(rest.iter());
+                out.push('\n');
+                break;
+            }
+            let cut = rest[..cols].iter().rposition(|c| *c == ' ').filter(|&i| i > cols / 2).map(|i| i + 1).unwrap_or(cols);
+            out.extend(rest[..cut].iter());
+            out.push('\n');
+            rest.drain(..cut);
+        }
+    }
+    out.pop();
+    out
 }
 
 // ----------------------------------------------------------------------------------- refresh
@@ -467,6 +573,7 @@ fn refresh(app: &App, st: &mut State) {
     let l = &st.l;
     let mut list = presets::builtin();
     list.extend(presets::from_play_ps1(&l.source(&b), &b.name, backend::fsr4_ready(l)));
+    list.extend(presets::from_bat_presets(&l.source(&b), &b.name));
     list.extend(presets::own(&l.home.join("presets")));
     let label = presets::label(&b, &list);
     let mut names: Vec<SharedString> = vec![];
@@ -485,9 +592,15 @@ fn refresh(app: &App, st: &mut State) {
     let (gname, _, _) = model::game_info(&game);
     app.set_game_title(ss(if l.cfg.game_dir.is_empty() { "Choose your game under Builds".to_string() } else { gname }));
     let nv_proton = runtime::nv_proton(l).and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_else(|| "no Proton".into());
-    let wine = if runtime::nvidia(l) { nv_proton.as_str() } else if !l.xmem().join("run.sh").exists() { "no runtime yet" } else if backend::run_conf(l).lines().any(|x| x.trim() == "USE_SYSTEM_WINE=1") { "System Wine" } else { "Proton" };
+    let wine = if runtime::plain(l) { nv_proton.as_str() } else if !l.xmem().join("run.sh").exists() { "no runtime yet" } else if backend::run_conf(l).lines().any(|x| x.trim() == "USE_SYSTEM_WINE=1") { "System Wine" } else { "Proton" };
     let console = if b.console == "series-s" { "Series S" } else { "Series X" };
-    let kind = if b.kind == "xmem" { "xmem" } else if runtime::nvidia(l) { "NVIDIA" } else { "on xmem" };
+    let kind = match runtime::kind(l, &b) {
+        _ if runtime::nvidia(l) => "NVIDIA",
+        runtime::Kind::Plain => "on Proton",
+        runtime::Kind::Own => "its own runtime",
+        runtime::Kind::Xmem if b.kind == "xmem" => "xmem",
+        runtime::Kind::Xmem => "on xmem",
+    };
     let kind = if b.name.eq_ignore_ascii_case(kind) { String::new() } else { format!(" · {kind}") };
     app.set_game_sub(ss(format!("{}{kind} · {wine} · {console}", b.name)));
     let art = game.join("xbs_splash.png");
@@ -606,8 +719,9 @@ fn refresh_sheet(app: &App, st: &mut State) {
         "builds" => refresh_builds(app, st),
         "logs" => {
             app.set_log_tab(st.log_tab);
-            app.set_game_log(ss(st.game_lines.iter().rev().take(200).rev().cloned().collect::<Vec<_>>().join("\n")));
-            app.set_jobs_log(ss(st.job_lines.iter().rev().take(200).rev().cloned().collect::<Vec<_>>().join("\n")));
+            let cols = app.get_log_chars().max(40) as usize;
+            app.set_game_log(ss(wrap_log(st.game_lines.iter().rev().take(200).rev(), cols)));
+            app.set_jobs_log(ss(wrap_log(st.job_lines.iter().rev().take(200).rev(), cols)));
             let items: Vec<Item> = backend::sessions(&st.l, &b, 30)
                 .iter()
                 .map(|s| Item {
@@ -769,8 +883,13 @@ fn start_next(st: &mut State) {
         _ => {
             let b = l.cfg.builds.iter().find(|b| b.id == id).cloned().or_else(|| l.current().cloned());
             b.and_then(|b| {
+                // the build's runtime (xmem's or its own) gets the game, and a run.conf before its setup
+                let root = runtime::root(l, &b);
+                if mode == "setup" {
+                    backend::first_conf(l, &root);
+                }
                 if ["shaders", "warm", "play"].contains(&mode.as_str()) && !l.cfg.game_dir.is_empty() {
-                    backend::set_conf(l, "GAME", Some(&l.cfg.game_dir));
+                    backend::set_conf_at(&root, "GAME", Some(&l.cfg.game_dir));
                 }
                 backend::command(l, &b, &mode)
             })
@@ -826,7 +945,7 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
             "clone" | "getxmem" => {
                 if mode == "getxmem" {
                     st.l.cfg.xmem_dir = st.l.home.join("xmem").display().to_string();
-                    backend::first_conf(&st.l);
+                    backend::first_conf(&st.l, &st.l.xmem());
                     st.enqueue("setup", "xmem");
                 }
                 let added = st.l.discover();
@@ -839,9 +958,15 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
                 }
             }
             "prefix" => {
+                let wine = runtime::wine_label(&st.l);
+                st.l.cfg.prefix_wine.insert(id.clone(), wine);
+                st.prefix_sizes.clear();
                 // a prefix made here becomes the one builds run in (xmem's own is the default: no setting)
-                st.l.cfg.prefix = if Path::new(&id) == st.l.xmem().join("local/prefix") { String::new() } else { id.clone() };
-                st.l.save();
+                // (the stock vkd3d-proton prefix is not chosen: it is used while xmem's vkd3d-proton is off)
+                if Path::new(&id) != runtime::stock_prefix(&st.l) {
+                    st.l.cfg.prefix = if Path::new(&id) == st.l.xmem().join("local/prefix") { String::new() } else { id.clone() };
+                    st.l.save();
+                }
             }
             "patches" => {
                 // the patched repo is built again
@@ -860,7 +985,7 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
             }
             "warm" => {
                 if let Some(b) = &b {
-                    backend::count_native(&st.l, b);
+                    backend::count_native(&st.l, b, true);
                 }
             }
             _ => {}
@@ -881,7 +1006,7 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
 fn launch(st: &mut State, id: &str) {
     let Some(b) = st.l.cfg.builds.iter().find(|b| b.id == id).cloned() else { return };
     if !st.l.cfg.game_dir.is_empty() {
-        backend::set_conf(&st.l, "GAME", Some(&st.l.cfg.game_dir));
+        backend::set_conf_at(&runtime::root(&st.l, &b), "GAME", Some(&st.l.cfg.game_dir));
     }
     match backend::launch(&st.l, &b) {
         Ok((child, log)) => {
@@ -910,7 +1035,7 @@ fn play(st: &mut State) {
         st.flash("No NVIDIA build yet: Status → Get one", false);
         return;
     }
-    if runtime::nvidia(&st.l) && !runtime::dxc_ready(&st.l) {
+    if runtime::plain(&st.l) && !runtime::dxc_ready(&st.l) {
         st.enqueue("dxc", &b.id);
     }
     if !st.l.exe(&b).exists() {
@@ -1095,6 +1220,13 @@ fn tick(app: &App, st: &mut State) {
                 let total: u64 = v.iter().map(|o| o.size).sum();
                 st.leftovers_note = if v.is_empty() { "Nothing to clean up.".into() } else { format!("{} things, {} in all. Remove each with its button.", v.len(), util::human(total)) };
                 st.leftovers = v;
+            }
+            Async::PrefixRemoved(label, r) => {
+                match r {
+                    Ok(()) => st.flash(&format!("Deleted {label}"), true),
+                    Err(e) => st.flash(&format!("Could not delete {label}: {e}"), false),
+                }
+                st.prefix_sizes.clear();
             }
             Async::Removed(label, r) => {
                 match r {
@@ -1294,10 +1426,26 @@ fn wire(app: &App, s: &S) {
         }
         refresh_live(&app, st);
     });
-    cb!(on_opened, |st, app, _which: SharedString| {
+    cb!(on_opened, |st, app, which: SharedString| {
+        if which.as_str() == "runtime" {
+            st.prefix_sizes.clear();
+        }
         refresh_sheet(&app, st);
     });
     cb!(on_opt_toggled, |st, app, id: SharedString, v: bool| {
+        if let Some(part) = id.strip_prefix("r:part:") {
+            st.l.cfg.xmem_off.retain(|p| p != part);
+            if !v {
+                st.l.cfg.xmem_off.push(part.to_string());
+            }
+            st.l.save();
+            // Proton's vkd3d-proton goes in a prefix of its own: made now if it is not there
+            if !runtime::prefix_ready(&st.l) {
+                let p = runtime::prefix(&st.l).display().to_string();
+                st.enqueue("prefix", &p);
+                start_next(st);
+            }
+        }
         if let Some(i) = id.strip_prefix("r:patch:").and_then(|i| i.parse::<usize>().ok()) {
             if let Some((target, name)) = st.patch_rows.get(i).cloned() {
                 let key = format!("{target}/{name}");
@@ -1336,12 +1484,34 @@ fn wire(app: &App, s: &S) {
             }
             "r:nvproton" => {
                 if let Some(p) = backend::protons().get(i as usize) {
+                    let (old, cur) = (runtime::wine_label(&st.l), runtime::prefix(&st.l).display().to_string());
+                    st.l.cfg.prefix_wine.entry(cur).or_insert(old);
                     st.l.cfg.nv_proton = p.display().to_string();
+                    // each Proton has its own prefix (made by Proton at the next start); the old one stays
+                    st.l.cfg.nv_prefix.clear();
+                    let made = runtime::prefix(&st.l).display().to_string();
+                    let name = runtime::wine_label(&st.l);
+                    st.l.cfg.prefix_wine.entry(made).or_insert(name);
+                    st.flash("Proton changed: it gets a prefix of its own; the old one is kept", true);
                 }
+            }
+            "r:buildruntime" => {
+                if let Some(b) = st.build() {
+                    let v = build_runtimes(&st.l, &b).get(i as usize).map(|(v, _)| v.to_string()).unwrap_or_default();
+                    if let Some(x) = st.l.cfg.builds.iter_mut().find(|x| x.id == b.id) {
+                        x.runtime = v;
+                    }
+                    let b = st.build().unwrap();
+                    st.flash(&format!("{} runs on {}", b.name, kind_label(runtime::kind(&st.l, &b))), true);
+                }
+            }
+            "r:amdruntime" => {
+                st.l.cfg.amd_runtime = if i == 1 { "proton".into() } else { String::new() };
+                st.flash(if i == 1 { "Builds run on their own on Proton (Status shows what is needed)" } else { "Builds run on xmem" }, true);
             }
             "r:prefix" => {
                 if let Some((_, p)) = runtime::list(&st.l).get(i as usize).cloned() {
-                    if runtime::nvidia(&st.l) {
+                    if runtime::plain(&st.l) {
                         st.l.cfg.nv_prefix = p.display().to_string();
                     } else {
                         st.l.cfg.prefix = if p == st.l.xmem().join("local/prefix") { String::new() } else { p.display().to_string() };
@@ -1352,6 +1522,9 @@ fn wire(app: &App, s: &S) {
         }
         st.l.save();
         if id.as_str() == "g:wine" || id.as_str() == "r:wine" {
+            // the prefix in use is kept for the Wine it was made with
+            let (old, cur) = (runtime::wine_label(&st.l), runtime::prefix(&st.l).display().to_string());
+            st.l.cfg.prefix_wine.entry(cur).or_insert(old);
             let protons = backend::protons();
             if i == 0 {
                 backend::set_conf(&st.l, "PROTON", None);
@@ -1360,7 +1533,26 @@ fn wire(app: &App, s: &S) {
                 backend::set_conf(&st.l, "USE_SYSTEM_WINE", None);
                 backend::set_conf(&st.l, "PROTON", Some(&p.display().to_string()));
             }
-            st.flash("Wine changed: run Set up (Status) to make its prefix", true);
+            // a prefix of the new Wine: the one made with it before, else a new one (xmem's runtime;
+            // a build's own runtime keeps its one prefix)
+            if runtime::kind_cur(&st.l) == runtime::Kind::Xmem {
+                let wine = runtime::wine_label(&st.l);
+                match runtime::prefix_for_wine(&st.l, &wine) {
+                    Some(p) => {
+                        st.l.cfg.prefix = if p == st.l.xmem().join("local/prefix") { String::new() } else { p.display().to_string() };
+                        st.flash(&format!("{wine}: back to its prefix ({})", util::tilde(&p)), true);
+                    }
+                    None => {
+                        let dir = runtime::wine_prefix_dir(&st.l).display().to_string();
+                        st.enqueue("prefix", &dir);
+                        start_next(st);
+                        st.flash(&format!("{wine}: making a prefix for it; the old one is kept"), true);
+                    }
+                }
+                st.l.save();
+            } else {
+                st.flash("Wine changed: run Set up (Status) to make its prefix", true);
+            }
         }
         if let Some(d) = options::def(&id) {
             if let Kind::Choice(list) = d.kind {
@@ -1396,7 +1588,7 @@ fn wire(app: &App, s: &S) {
             "g:pickgame" => pick(st, "Your dump of the game", true, Async::GameDir),
             "r:newprefix" => {
                 let dir = runtime::prefixes_dir(&st.l).join(format!("prefix-{}", util::stamp()));
-                if runtime::nvidia(&st.l) {
+                if runtime::plain(&st.l) {
                     st.l.cfg.nv_prefix = dir.join("pfx").display().to_string();
                     st.l.save();
                     st.flash("New prefix: Proton makes it at the next start", true);
@@ -1412,6 +1604,25 @@ fn wire(app: &App, s: &S) {
             "r:dxc" => {
                 st.enqueue("dxc", &st.l.cfg.current.clone());
                 start_next(st);
+            }
+            x if x.starts_with("r:delprefix:") => {
+                let path = x["r:delprefix:".len()..].parse::<usize>().ok().and_then(|i| st.prefix_rows.get(i).cloned());
+                if let Some(target) = path.as_ref().and_then(|p| runtime::deletable(&st.l, p)) {
+                    if st.playing() || st.busy() {
+                        st.flash("Wait until nothing runs", false);
+                    } else {
+                        let label = util::tilde(&target);
+                        st.flash(&format!("Deleting {label}…"), true);
+                        let q = st.asyncs.clone();
+                        let key = path.unwrap().display().to_string();
+                        st.l.cfg.prefix_wine.remove(&key);
+                        st.l.save();
+                        std::thread::spawn(move || {
+                            let r = std::fs::remove_dir_all(&target).map_err(|e| e.to_string());
+                            q.lock().unwrap().push_back(Async::PrefixRemoved(label, r));
+                        });
+                    }
+                }
             }
             x if x.starts_with("r:addpatch:") => {
                 st.patch_target = x["r:addpatch:".len()..].to_string();
@@ -1449,7 +1660,7 @@ fn wire(app: &App, s: &S) {
                 }
                 st.updates.lock().unwrap().retain(|k, _| k == "laurel");
             }
-            "runtime" if !st.l.xmem().join("run.sh").exists() => st.enqueue("getxmem", "xmem"),
+            "runtime" if !runtime::rt(&st.l).join("run.sh").exists() => st.enqueue("getxmem", "xmem"),
             "runtime" | "wine" => st.enqueue("setup", &cur),
             "game" => pick(st, "Your dump of the game", true, Async::GameDir),
             "prefix" => {
@@ -1705,11 +1916,17 @@ fn new_state() -> State {
     firstrun::ensure(&mut l);
     l.discover();
     l.save();
-    // pipelines made ahead, when no warm has said so yet (counting is quick)
-    for b in l.cfg.builds.clone() {
-        if backend::meta(&l, &b)["pipelines_on_disk"].is_null() {
-            backend::count_native(&l, &b);
+    // the prefix in use was made with the Wine set now (as good a guess as there is, once)
+    if runtime::prefix(&l).join("system.reg").exists() {
+        let (p, w) = (runtime::prefix(&l).display().to_string(), runtime::wine_label(&l));
+        if !l.cfg.prefix_wine.contains_key(&p) {
+            l.cfg.prefix_wine.insert(p, w);
+            l.save();
         }
+    }
+    // pipelines made ahead, counted again in each build's own folder (counting is quick)
+    for b in l.cfg.builds.clone() {
+        backend::count_native(&l, &b, false);
     }
     State {
         l,
@@ -1745,6 +1962,8 @@ fn new_state() -> State {
         switch_group: String::new(),
         patch_rows: vec![],
         patch_target: String::new(),
+        prefix_rows: vec![],
+        prefix_sizes: HashMap::new(),
         leftovers: vec![],
         leftovers_note: "Look for old logs, crash dumps, what removed builds left, and old setups' prefixes and folders.".into(),
     }
@@ -1782,8 +2001,26 @@ fn main() -> Result<(), slint::PlatformError> {
     // laurel --presets <repo>: the presets a repo's scripts/play.ps1 gives (to check the parser)
     if args.get(1).map(String::as_str) == Some("--presets") {
         let repo = PathBuf::from(args.get(2).cloned().unwrap_or_default());
-        for p in presets::from_play_ps1(&repo, "repo", true) {
+        for p in presets::from_play_ps1(&repo, "repo", true).into_iter().chain(presets::from_bat_presets(&repo, "repo")) {
             println!("{}\t{}", p.name, p.values.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" "));
+        }
+        return Ok(());
+    }
+    // laurel --runtimes: what each build runs on, and why (reads only)
+    if args.get(1).map(String::as_str) == Some("--runtimes") {
+        let l = Laurel::load();
+        println!("card: {}", if runtime::gpu(&l).is_empty() { "not chosen" } else { runtime::gpu(&l) });
+        for b in &l.cfg.builds {
+            let (_, why) = runtime::auto(&l, b);
+            let set = if b.runtime.is_empty() { format!("auto ({why})") } else { format!("set to {}", b.runtime) };
+            println!(
+                "{}	{}	{}	prefix {}	{}",
+                b.name,
+                kind_label(runtime::kind(&l, b)),
+                if runtime::fits(&l, b) { "for this card" } else { "other card" },
+                util::tilde(runtime::prefix_for(&l, b)),
+                set
+            );
         }
         return Ok(());
     }
@@ -1822,6 +2059,15 @@ fn main() -> Result<(), slint::PlatformError> {
             ask_gpu(&app, &s.borrow(), true);
         }
         app.set_search(ss(args.get(4).cloned().unwrap_or_default()));
+        if args.get(3).map(String::as_str) == Some("logs") {
+            // LAUREL_TEST_LOG=<file>: show that log instead of the current build's newest
+            if let Some(p) = std::env::var_os("LAUREL_TEST_LOG").map(PathBuf::from) {
+                let mut st = s.borrow_mut();
+                st.log_pos = std::fs::metadata(&p).map(|m| m.len().saturating_sub(30000)).unwrap_or(0);
+                st.log_path = Some(p);
+            }
+            follow_log(&mut s.borrow_mut());
+        }
         refresh(&app, &mut s.borrow_mut());
         app.show()?;
         headless::render(&win, w, h, &args[2]);

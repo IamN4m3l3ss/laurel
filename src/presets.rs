@@ -61,9 +61,15 @@ pub fn builtin() -> Vec<Preset> {
 /// Braces inside quoted strings do not count.
 fn block(text: &str, open: usize) -> Option<(&str, usize)> {
     let bytes = text.as_bytes();
-    let (mut depth, mut quote) = (0usize, None::<u8>);
+    let (mut depth, mut quote, mut comment) = (0usize, None::<u8>, false);
     for (i, &c) in bytes.iter().enumerate().skip(open) {
+        // a # comment runs to the end of its line: its apostrophes ("the title's") are no strings
+        if comment {
+            comment = c != b'\n';
+            continue;
+        }
         match quote {
+            None if c == b'#' => comment = true,
             Some(q) if c == q => quote = None,
             Some(_) => {}
             None if c == b'\'' || c == b'"' => quote = Some(c),
@@ -83,9 +89,13 @@ fn block(text: &str, open: usize) -> Option<(&str, usize)> {
 fn assignments(body: &str, into: &mut BTreeMap<String, String>) {
     // `$settings.VICTORY_X = '1'`, or `VICTORY_X = '1'` inside the `@{ }` hashtable; values that
     // are not quoted literals (paths the script works out) are left to the runtime
+    // (not in # comments, which show other values: "-More @{VICTORY_X='1'}: on")
     let re = regex::Regex::new(r"(?:\$settings\.)?(VICTORY_[A-Z0-9_]+)\s*=\s*'([^']*)'").unwrap();
-    for c in re.captures_iter(body) {
-        into.insert(c[1].to_string(), c[2].to_string());
+    for line in body.lines() {
+        let code = line.split('#').next().unwrap_or("");
+        for c in re.captures_iter(code) {
+            into.insert(c[1].to_string(), c[2].to_string());
+        }
     }
 }
 
@@ -114,6 +124,57 @@ fn branch(text: &str, cond: &str) -> (BTreeMap<String, String>, BTreeMap<String,
     (yes, no)
 }
 
+/// The presets a repo keeps as Windows batch files (presets/*.bat, *.cmd): each a list of
+/// `set "VICTORY_X=value"` lines, named in its REM header ("PRESET 4: Safe Mode …"). Values with a
+/// %VAR% in them are the script's own paths (game, cache, saves): Laurel sets those itself.
+pub fn from_bat_presets(src: &Path, build_name: &str) -> Vec<Preset> {
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(src.join("presets"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("bat") || x.eq_ignore_ascii_case("cmd")))
+        .collect();
+    files.sort();
+    files.iter().filter_map(|f| parse_bat(&read(f), f.file_stem()?.to_string_lossy().as_ref(), build_name)).collect()
+}
+
+fn parse_bat(text: &str, stem: &str, build_name: &str) -> Option<Preset> {
+    let set = regex::Regex::new(r#"(?i)^\s*set\s+"(VICTORY_[A-Z0-9_]+)=([^"]*)""#).unwrap();
+    let mut values = BTreeMap::new();
+    let (mut title, mut desc) = (String::new(), vec![]);
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rem) = t.strip_prefix("REM ").or_else(|| t.strip_prefix("rem ")).map(str::trim) {
+            if rem.is_empty() || rem.chars().all(|c| c == '=' || c == '-') {
+                continue;
+            }
+            match rem.split_once(':') {
+                Some((head, rest)) if title.is_empty() && head.to_uppercase().starts_with("PRESET") => title = rest.trim().to_string(),
+                _ if !title.is_empty() && values.is_empty() => desc.push(rem.to_string()),
+                _ => {}
+            }
+        } else if let Some(c) = set.captures(t) {
+            if !c[2].contains('%') {
+                values.insert(c[1].to_string(), c[2].to_string());
+            }
+        }
+    }
+    if values.is_empty() {
+        return None;
+    }
+    // "4_Safe_Mode_8GB_12GB_VRAM" when there is no header
+    let name = if title.is_empty() { stem.trim_start_matches(|c: char| c.is_ascii_digit() || c == '_').replace('_', " ") } else { title };
+    Some(Preset {
+        name: format!("{build_name}: {name}"),
+        desc: if desc.is_empty() { format!("from {stem}.bat") } else { desc.join(" ") },
+        console: String::new(),
+        values,
+        extra: String::new(),
+        origin: Origin::Repo,
+    })
+}
+
 /// The presets a repo's scripts/play.ps1 describes: its base settings with its normal and -Safe
 /// sides, -RayTracing and -S70 (which needs FSR 4, set up by Laurel's "Set up FSR 4").
 pub fn from_play_ps1(src: &Path, build_name: &str, fsr4: bool) -> Vec<Preset> {
@@ -139,7 +200,21 @@ fn parse_play_ps1(text: &str, build_name: &str, fsr4: bool) -> Vec<Preset> {
         extra: String::new(),
         origin: Origin::Repo,
     };
-    let (safe, normal) = branch(&text, "Safe");
+    let (safe, mut normal) = branch(&text, "Safe");
+    // switches the script turns on unless -Safe (`if (-not $Safe) { … $Fast = $true }`): what their
+    // own blocks set is part of how it is played normally
+    let on = regex::Regex::new(r"if\s*\(\s*-not\s+\$Safe\s*\)\s*\{").unwrap();
+    let truthy = regex::Regex::new(r"\$(\w+)\s*=\s*\$true").unwrap();
+    let mut defaults: Vec<String> = vec![];
+    for m in on.find_iter(&text) {
+        if let Some((body, _)) = block(&text, m.end() - 1) {
+            defaults.extend(truthy.captures_iter(body).map(|c| c[1].to_string()).filter(|n| n != "Safe"));
+        }
+    }
+    defaults.dedup();
+    for d in &defaults {
+        normal.extend(branch(&text, d).0);
+    }
     let (rt, _) = branch(&text, "RayTracing");
     let (s70, _) = branch(&text, "S70");
     let mut normal_set = base.clone();
@@ -304,6 +379,34 @@ if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
     fn s70_says_when_fsr4_is_missing() {
         let ps = parse_play_ps1(PROTON, "p", false);
         assert!(ps.iter().any(|p| p.name == "p: S70 (set up FSR 4 first)"));
+    }
+
+    #[test]
+    fn comments_with_apostrophes_and_values() {
+        let text = "$settings = @{\n    VICTORY_A = '1'\n    # the title's cap; -More @{VICTORY_B='1'}: on\n    VICTORY_B = '0'\n}\nif ($Safe) { $settings.VICTORY_A = '0' }\n";
+        let out = parse_play_ps1(text, "b", true);
+        assert_eq!(out[0].values["VICTORY_B"], "0");
+        assert_eq!(out[1].values["VICTORY_A"], "0");
+    }
+
+    #[test]
+    fn switches_on_unless_safe() {
+        let text = "$settings = @{ VICTORY_A = '1' }\nif (-not $Safe) {\n    if (-not $NoFast) { $Fast = $true }\n}\nif ($Fast) { $settings.VICTORY_FAST = '1' }\nif ($Safe) { $settings.VICTORY_A = '0' }\n";
+        let out = parse_play_ps1(text, "b", true);
+        assert_eq!(out[0].values.get("VICTORY_FAST").map(String::as_str), Some("1"));
+        assert!(!out[1].values.contains_key("VICTORY_FAST"), "safe leaves it out");
+    }
+
+    #[test]
+    fn bat_presets() {
+        let text = "@echo off\nREM ====\nREM  PRESET 4: Safe Mode (Stability)\nREM  Strict budgets.\nREM ====\nif not exist \"%ROOT%\\config.bat\" (\n  exit /b 1\n)\nset \"VICTORY_GAME_DIR=%GAME_DIR%\"\nset \"VICTORY_VSYNC=1\"\n  set \"VICTORY_AMBIENT=0.75\"\n\"%GAME_EXE%\"\n";
+        let p = parse_bat(text, "4_Safe_Mode", "b").unwrap();
+        assert_eq!(p.name, "b: Safe Mode (Stability)");
+        assert_eq!(p.desc, "Strict budgets.");
+        assert_eq!(p.values.len(), 2, "paths (%VAR%) are Laurel's: {:?}", p.values);
+        assert_eq!(p.values["VICTORY_AMBIENT"], "0.75");
+        assert_eq!(parse_bat("set \"VICTORY_X=1\"", "5_Wave_Test", "b").unwrap().name, "b: Wave Test");
+        assert!(parse_bat("echo hi", "x", "b").is_none());
     }
 
     #[test]

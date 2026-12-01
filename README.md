@@ -12,8 +12,13 @@ Build, run and switch between game builds on Linux, on AMD or NVIDIA.
   build starts in seconds.
 - **AMD and NVIDIA:** AMD runs on a patched runtime (RADV, vkd3d-proton, Wine); NVIDIA runs on
   Proton through umu-run. Laurel asks once, at the first start.
-- **Runtime panel:** pick Wine or Proton, switch between the prefixes on your PC or make a new one,
-  and turn patches for the runtime or any build on and off.
+- **Runtime per build:** each build runs on what it brings. One with its own Linux runtime and
+  patches is set up and run with those; one that sets itself up runs on Proton; a Windows build runs on
+  the patched runtime, or on a plain Proton if you prefer. Any build can be set by hand.
+- **Runtime panel:** pick Wine or Proton, turn off the patched RADV, vkd3d-proton or wineserver one
+  at a time, and turn patches for the runtime or any build on and off.
+- **Prefixes:** changing Wine or Proton moves to a prefix made with it and keeps the old one for
+  changing back. See every prefix with its size and Wine, and delete the ones you no longer need.
 - **Switch manager:** every switch a build reads, grouped by area, with the description from the
   build's own code. A new build brings its own; your notes stay with the switch.
 - **Presets:** built-in ones, the settings a repo's own launch script uses, and your own.

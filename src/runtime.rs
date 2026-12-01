@@ -1,9 +1,10 @@
 //! What runs a build, piece by piece: the graphics card (which decides the launch path), the Wine
 //! prefix, patches, and the NVIDIA path.
 //!
-//! AMD: every build goes through xmem's run.sh (its patched RADV, vkd3d-proton, Wine).
-//! NVIDIA: xmem is AMD-only (its RADV, its power and RADV settings, AMD's FSR 4 driver part), so NVIDIA
-//! builds run on a plain Proton through umu-run (else `proton run`), with the fork's own `play`.
+//! AMD: builds go through xmem's run.sh (its patched RADV, vkd3d-proton, wineserver), each part of
+//! which can be turned off; or, with no xmem at all, the plain path.
+//! The plain path (always on NVIDIA: xmem is AMD-only): a plain Proton through umu-run (else
+//! `proton run`), with the build's own `play` when it has one (the NVIDIA fork), else `run`.
 use crate::backend::Cmd;
 use crate::model::{self, Build, Laurel};
 use crate::util::{self, read, win};
@@ -66,6 +67,138 @@ pub fn nvidia(l: &Laurel) -> bool {
     gpu(l) == "nvidia"
 }
 
+/// What a build runs on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// xmem's run.sh and its patched RADV, vkd3d-proton and wineserver
+    Xmem,
+    /// the build's own run.sh, set up with its own patches (an xmem-like Linux fork)
+    Own,
+    /// a plain Proton, no xmem (NVIDIA always)
+    Plain,
+}
+
+/// A build that is a Linux runtime itself: its own run.sh, env.sh and setup.sh (and patches).
+pub fn has_own(src: &Path) -> bool {
+    ["run.sh", "env.sh", "setup.sh"].iter().all(|f| src.join(f).is_file())
+}
+
+/// The runtime patches (mesa, vkd3d, wine …) a runtime is set up with: name and content.
+fn runtime_patches(root: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(root.join("patches"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".patch"))
+        .map(|e| (e.file_name().to_string_lossy().to_string(), std::fs::read(e.path()).unwrap_or_default()))
+        .collect();
+    v.sort();
+    v
+}
+
+/// What the build brings decides, unless it was set: (kind, why).
+pub fn auto(l: &Laurel, b: &Build) -> (Kind, &'static str) {
+    let default = if l.cfg.amd_runtime == "proton" { Kind::Plain } else { Kind::Xmem };
+    if nvidia(l) {
+        return (Kind::Plain, "NVIDIA: a plain Proton");
+    }
+    if b.kind == "xmem" {
+        return (default, "xmem's own build");
+    }
+    let src = l.source(b);
+    if has_own(&src) {
+        // the same patches as xmem: one runtime set up for both, not two
+        return if runtime_patches(&src) == runtime_patches(&l.xmem()) && has_own(&l.xmem()) {
+            (Kind::Xmem, "its runtime patches are xmem's: xmem's runtime is shared")
+        } else {
+            (Kind::Own, "it brings its own runtime and patches")
+        };
+    }
+    if has_play(&src) {
+        return (Kind::Plain, "it sets itself up (play)");
+    }
+    (default, if default == Kind::Xmem { "a Windows build: on xmem" } else { "a Windows build: on Proton (your default)" })
+}
+
+pub fn kind(l: &Laurel, b: &Build) -> Kind {
+    if nvidia(l) {
+        return Kind::Plain;
+    }
+    match b.runtime.as_str() {
+        "xmem" => Kind::Xmem,
+        "proton" => Kind::Plain,
+        "own" if has_own(&l.source(b)) => Kind::Own,
+        _ => auto(l, b).0,
+    }
+}
+
+/// Where the build's runtime lives (run.sh, run.conf, deps, its prefix).
+pub fn root(l: &Laurel, b: &Build) -> PathBuf {
+    if kind(l, b) == Kind::Own { l.source(b) } else { l.xmem() }
+}
+
+/// The kind and root of the build Laurel shows (what the panels and Status act on).
+pub fn kind_cur(l: &Laurel) -> Kind {
+    match l.current() {
+        Some(b) => kind(l, b),
+        None if nvidia(l) || l.cfg.amd_runtime == "proton" => Kind::Plain,
+        None => Kind::Xmem,
+    }
+}
+
+pub fn rt(l: &Laurel) -> PathBuf {
+    l.current().map(|b| root(l, b)).unwrap_or_else(|| l.xmem())
+}
+
+/// The current build runs without xmem, on a plain Proton.
+pub fn plain(l: &Laurel) -> bool {
+    kind_cur(l) == Kind::Plain
+}
+
+/// One of xmem's parts ("radv", "vkd3d", "wineserver") is in use (by the current build).
+pub fn xmem_part(l: &Laurel, part: &str) -> bool {
+    kind_cur(l) == Kind::Xmem && !l.cfg.xmem_off.iter().any(|p| p == part)
+}
+
+/// The system's RADV, for when xmem's is off.
+pub fn system_radv() -> Option<PathBuf> {
+    ["/usr/share/vulkan/icd.d/radeon_icd.json", "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json"].into_iter().map(PathBuf::from).find(|p| p.exists())
+}
+
+/// A stock vkd3d-proton (x86_64 d3d12.dll and d3d12core.dll) from an installed Proton, for when
+/// xmem's is off.
+pub fn stock_vkd3d() -> Option<PathBuf> {
+    crate::backend::protons().into_iter().rev().flat_map(|p| [p.join("files/lib/wine/vkd3d-proton/x86_64-windows"), p.join("files/lib64/wine/vkd3d-proton")]).find(|d| d.join("d3d12.dll").exists() && d.join("d3d12core.dll").exists())
+}
+
+/// What run.sh gets for the parts turned off and the prefix (it exports its arguments after its own
+/// settings). A build with its own runtime gets none: its own parts and prefix are the point.
+pub fn xmem_part_pairs(l: &Laurel, b: &Build) -> Vec<String> {
+    let mut p = vec![];
+    if kind(l, b) != Kind::Xmem {
+        return p;
+    }
+    let off = |part: &str| l.cfg.xmem_off.iter().any(|x| x == part);
+    if off("radv") {
+        if let Some(icd) = system_radv() {
+            p.push(format!("VK_DRIVER_FILES={}", icd.display()));
+        }
+    }
+    if off("wineserver") {
+        p.push("VICTORY_WINE_VIEW_TREE=0".into());
+    }
+    let pre = prefix_for(l, b);
+    if pre != l.xmem().join("local/prefix") {
+        p.push(format!("WINEPREFIX={}", pre.display()));
+    }
+    p
+}
+
+/// Whether the build has the NVIDIA fork's `play` (it sets itself up); else it is started with `run`.
+pub fn has_play(src: &Path) -> bool {
+    read(src.join("apps/victory/src/main.rs")).contains("Play(play::Play)")
+}
+
 /// Whether a build belongs to the card Laurel runs for (the xmem build is AMD's runtime itself).
 pub fn fits(l: &Laurel, b: &Build) -> bool {
     let nv = b.kind == "repo" && model::is_nvidia(&l.source(b));
@@ -82,20 +215,76 @@ pub fn prefixes_dir(l: &Laurel) -> PathBuf {
     l.home.join("prefixes")
 }
 
-/// NVIDIA's default prefix: proton keeps a prefix in <compat data>/pfx, so this works for both
-/// umu-run (WINEPREFIX) and `proton run` (STEAM_COMPAT_DATA_PATH).
-fn nvidia_default(l: &Laurel) -> PathBuf {
-    prefixes_dir(l).join("nvidia/pfx")
+/// The plain path's default prefix: one per Proton (a newer Proton upgrades a prefix, an older one
+/// cannot use it), so changing Proton keeps the old prefix for changing back. Proton keeps a prefix
+/// in <compat data>/pfx, so this works for umu-run (WINEPREFIX) and `proton run`.
+fn plain_default(l: &Laurel) -> PathBuf {
+    let name = nv_proton(l).and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_else(|| "proton".into());
+    prefixes_dir(l).join(format!("proton-{}", slug(&name))).join("pfx")
 }
 
-/// The prefix builds run in.
+fn slug(s: &str) -> String {
+    let s: String = s.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect();
+    s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-")
+}
+
+/// The Wine the current build's prefix is made with: the Proton on the plain path, else what the
+/// runtime's run.conf says.
+pub fn wine_label(l: &Laurel) -> String {
+    if plain(l) {
+        return nv_proton(l).and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_else(|| "Proton".into());
+    }
+    let conf = crate::backend::run_conf(l);
+    if conf.lines().any(|x| x.trim() == "USE_SYSTEM_WINE=1") {
+        let v = crate::backend::system_wine();
+        return if v.is_empty() { "System Wine".into() } else { v };
+    }
+    match crate::backend::conf_value(&conf, "PROTON") {
+        Some(p) if !p.is_empty() => Path::new(&p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(p),
+        _ => "Proton (found by xmem)".into(),
+    }
+}
+
+/// A prefix made with this Wine before, still there.
+pub fn prefix_for_wine(l: &Laurel, wine: &str) -> Option<PathBuf> {
+    l.cfg.prefix_wine.iter().filter(|(_, w)| *w == wine).map(|(p, _)| PathBuf::from(p)).find(|p| is_prefix(p))
+}
+
+/// Where a new prefix for the current Wine is made (xmem's runtime).
+pub fn wine_prefix_dir(l: &Laurel) -> PathBuf {
+    prefixes_dir(l).join(format!("xmem-{}", slug(&wine_label(l))))
+}
+
+/// What deleting a prefix removes (Proton's compat folder around a pfx), when Laurel may: one of
+/// its own (under prefixes/), not in use. xmem's own and prefixes elsewhere are left alone.
+pub fn deletable(l: &Laurel, p: &Path) -> Option<PathBuf> {
+    let target = if p.file_name().is_some_and(|n| n == "pfx") { p.parent()?.to_path_buf() } else { p.to_path_buf() };
+    (target.starts_with(prefixes_dir(l)) && target != prefixes_dir(l) && !prefix(l).starts_with(&target)).then_some(target)
+}
+
+/// xmem's runtime with Proton's own vkd3d-proton: a prefix of its own holds it.
+pub fn stock_prefix(l: &Laurel) -> PathBuf {
+    prefixes_dir(l).join("stock-vkd3d")
+}
+
+/// The prefix the current build runs in.
 pub fn prefix(l: &Laurel) -> PathBuf {
-    if nvidia(l) {
-        if l.cfg.nv_prefix.is_empty() { nvidia_default(l) } else { PathBuf::from(&l.cfg.nv_prefix) }
-    } else if l.cfg.prefix.is_empty() {
-        l.xmem().join("local/prefix")
-    } else {
-        PathBuf::from(&l.cfg.prefix)
+    match l.current() {
+        Some(b) => prefix_for(l, b),
+        None => l.xmem().join("local/prefix"),
+    }
+}
+
+/// The prefix a build runs in: Proton's for the plain path, the build's own runtime's (with its own
+/// vkd3d-proton) for its own, else the one chosen for xmem.
+pub fn prefix_for(l: &Laurel, b: &Build) -> PathBuf {
+    match kind(l, b) {
+        Kind::Plain if !l.cfg.nv_prefix.is_empty() => PathBuf::from(&l.cfg.nv_prefix),
+        Kind::Plain => plain_default(l),
+        Kind::Own => l.source(b).join("local/prefix"),
+        Kind::Xmem if l.cfg.xmem_off.iter().any(|x| x == "vkd3d") => stock_prefix(l),
+        Kind::Xmem if !l.cfg.prefix.is_empty() => PathBuf::from(&l.cfg.prefix),
+        Kind::Xmem => l.xmem().join("local/prefix"),
     }
 }
 
@@ -104,8 +293,10 @@ pub fn prefix(l: &Laurel) -> PathBuf {
 pub fn list(l: &Laurel) -> Vec<(String, PathBuf)> {
     let h = util::home();
     let mut cands: Vec<(String, PathBuf)> = vec![];
-    if nvidia(l) {
-        cands.push(("Laurel's NVIDIA prefix".into(), nvidia_default(l)));
+    if plain(l) {
+        cands.push(("Laurel's Proton prefix".into(), plain_default(l)));
+    } else if kind_cur(l) == Kind::Own {
+        cands.push(("this build's own".into(), prefix(l)));
     } else {
         cands.push(("xmem's own".into(), l.xmem().join("local/prefix")));
     }
@@ -142,18 +333,21 @@ pub fn list(l: &Laurel) -> Vec<(String, PathBuf)> {
     cands
 }
 
-/// Whether the prefix can run a build: on AMD it needs xmem's DLLs (vkd3d-proton's d3d12); on
-/// NVIDIA Proton makes and fills it at the first start.
+/// Whether the prefix can run a build: with xmem it needs the DLLs (vkd3d-proton's d3d12); on the
+/// plain path Proton makes and fills it at the first start.
 pub fn prefix_ready(l: &Laurel) -> bool {
     let p = prefix(l);
-    if nvidia(l) {
+    if plain(l) {
         return true;
     }
     is_prefix(&p) && p.join("drive_c/windows/system32/d3d12.dll").exists()
 }
 
-/// A job that makes (or fills) an AMD prefix with xmem's Wine and DLLs, as xmem's setup.sh does.
+/// A job that makes (or fills) an AMD prefix with the runtime's Wine and DLLs, as its setup.sh does
+/// (xmem's, or the build's own); with xmem's vkd3d-proton off, Proton's own goes in instead.
 pub fn prefix_command(l: &Laurel, path: &Path) -> Cmd {
+    let root = rt(l);
+    let vkd3d = if kind_cur(l) != Kind::Xmem || xmem_part(l, "vkd3d") { String::new() } else { stock_vkd3d().map(|d| d.display().to_string()).unwrap_or_else(|| "missing".into()) };
     let body = r#"set -e
 source "$1/env.sh"
 export WINEPREFIX="$2"
@@ -166,13 +360,21 @@ fi
 sys="$WINEPREFIX/drive_c/windows/system32"
 mkdir -p "$sys"
 d="$1/deps"
-cp "$d/vkd3d/build/libs/d3d12/d3d12.dll" "$d/vkd3d/build/libs/d3d12core/d3d12core.dll" "$d/dxgi.dll" "$d/d3dcompiler_47.dll" "$sys/"
+if [ -z "$3" ]; then
+  cp "$d/vkd3d/build/libs/d3d12/d3d12.dll" "$d/vkd3d/build/libs/d3d12core/d3d12core.dll" "$sys/"
+elif [ -f "$3/d3d12.dll" ]; then
+  echo "vkd3d-proton: $3"
+  cp "$3/d3d12.dll" "$3/d3d12core.dll" "$sys/"
+else
+  echo "no Proton with vkd3d-proton found: install one (Steam or GE-Proton)"; exit 1
+fi
+cp "$d/dxgi.dll" "$d/d3dcompiler_47.dll" "$sys/"
 if [ -d "$d/fsr4/system32" ]; then cp "$d/fsr4/system32"/*.dll "$sys/"; fi
 echo "prefix ready""#;
     Cmd {
-        argv: vec!["bash".into(), "-c".into(), body.into(), "laurel".into(), l.xmem().display().to_string(), path.display().to_string()],
+        argv: vec!["bash".into(), "-c".into(), body.into(), "laurel".into(), root.display().to_string(), path.display().to_string(), vkd3d],
         env: vec![],
-        cwd: l.xmem(),
+        cwd: root,
     }
 }
 
@@ -317,10 +519,10 @@ fn memory_cap() -> u64 {
     avail.saturating_sub(8192).max(2048)
 }
 
-/// The NVIDIA path's jobs: shaders, warm and play, the fork's own commands under Proton.
+/// The plain path's jobs: shaders, warm and play, the build's own commands under Proton.
 pub fn nv_command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
     let proton = nv_proton(l)?;
-    let prefix = prefix(l);
+    let prefix = prefix_for(l, b);
     let game = l.game();
     let (_, game_exe, _) = model::game_info(&game);
     let exe = l.exe(b);
@@ -332,6 +534,9 @@ pub fn nv_command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
     }
     let _ = std::fs::create_dir_all(prefix.parent().unwrap_or(&prefix));
     let mut env: Vec<(String, String)> = vec![
+        // what xmem's run.sh sets for every build (a build's own values come after and win)
+        ("VICTORY_BVH_BUILDER".into(), "1".into()),
+        ("VICTORY_BVH_IN_PLACE".into(), "1".into()),
         ("VICTORY_GAME_DIR".into(), win(&game)),
         ("VICTORY_CACHE_DIR".into(), win(l.cache(b))),
         ("VICTORY_DATA_DIR".into(), win(l.saves(b))),
@@ -377,6 +582,16 @@ pub fn nv_command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
                 argv.extend(["warm".into(), "--used".into()]);
             }
         }
+        "play" if !has_play(&l.source(b)) => {
+            // a build without play (made for xmem): run, as xmem's run.sh starts it, settings as env
+            argv.extend(["run".into(), win(game.join(&game_exe)), "--execute".into(), "--console".into(), if b.console == "series-s" { "series-s".into() } else { "series-x".into() }]);
+            env.extend(victory);
+            env.extend(dxc.iter().cloned());
+            if b.display == "borderless" {
+                env.push(("VICTORY_FULLSCREEN".into(), "1".into()));
+            }
+            env.extend(crate::backend::fg_env(l, b));
+        }
         "play" => {
             argv.extend(["play".into(), win(game.join(&game_exe)), "--dlss".into(), "off".into(), "--no-framegen-ready".into()]);
             if b.console == "series-s" {
@@ -398,7 +613,7 @@ pub fn nv_command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
     Some(Cmd { argv, env, cwd: state })
 }
 
-/// Ends every Wine process of the NVIDIA prefix, with the chosen Proton's wineserver.
+/// Ends every Wine process of the plain path's prefix, with the chosen Proton's wineserver.
 pub fn nv_stop(l: &Laurel) {
     if let Some(p) = nv_proton(l) {
         let _ = Command::new(p.join("files/bin/wineserver")).arg("-k").env("WINEPREFIX", prefix(l)).status();
@@ -423,6 +638,94 @@ mod tests {
         let h = util::home();
         assert_eq!(util::tilde(h.join("Laurel/xmem")), "~/Laurel/xmem");
         assert_eq!(util::tilde("/opt/x"), "/opt/x");
+    }
+
+    #[test]
+    fn xmem_parts_turned_off() {
+        let mut l = Laurel { home: PathBuf::from("/nonexistent/laurel"), cfg: Default::default() };
+        l.cfg.gpu = "amd".into();
+        let x = Build { id: "xmem".into(), kind: "xmem".into(), ..Default::default() };
+        assert!(xmem_part_pairs(&l, &x).is_empty());
+        l.cfg.xmem_off = vec!["radv".into(), "wineserver".into()];
+        let p = xmem_part_pairs(&l, &x);
+        assert_eq!(p.iter().any(|x| x.starts_with("VK_DRIVER_FILES=")), system_radv().is_some());
+        assert!(p.contains(&"VICTORY_WINE_VIEW_TREE=0".to_string()));
+        assert!(!p.iter().any(|x| x.starts_with("WINEPREFIX=")));
+        l.cfg.xmem_off.push("vkd3d".into());
+        assert!(xmem_part_pairs(&l, &x).contains(&format!("WINEPREFIX={}", stock_prefix(&l).display())));
+        // with no xmem at all, no part of it is in use
+        l.cfg.xmem_off.clear();
+        l.cfg.amd_runtime = "proton".into();
+        assert!(plain(&l) && !xmem_part(&l, "radv"));
+    }
+
+    /// Without xmem, a build made for it (no `play`) starts with `run`, its settings as env.
+    #[test]
+    fn plain_path_runs_builds_without_play() {
+        let dir = std::env::temp_dir().join(format!("laurel-plain-test-{}", std::process::id()));
+        let mut l = Laurel { home: dir.clone(), cfg: Default::default() };
+        l.cfg.gpu = "amd".into();
+        l.cfg.amd_runtime = "proton".into();
+        if nv_proton(&l).is_none() {
+            return; // no Proton on this machine
+        }
+        let mut b = Build::default();
+        b.id = "x".into();
+        b.kind = "repo".into();
+        b.source = dir.join("src").display().to_string();
+        b.values.insert("VICTORY_TEST".into(), "1".into());
+        let c = nv_command(&l, &b, "play").unwrap();
+        let i = c.argv.iter().position(|a| a == "run").expect("run");
+        assert_eq!(c.argv[i + 2..i + 5], ["--execute", "--console", "series-x"]);
+        assert!(!c.argv.iter().any(|a| a == "--set" || a.contains("xmem")));
+        assert!(c.env.iter().any(|(k, v)| k == "VICTORY_TEST" && v == "1"));
+        assert!(c.env.iter().any(|(k, _)| k == "VICTORY_DXC"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Auto: a build with its own runtime runs on it, unless its patches are xmem's; a build with
+    /// `play` sets itself up; a Windows build goes on the default.
+    #[test]
+    fn each_build_runs_on_what_it_brings() {
+        let dir = std::env::temp_dir().join(format!("laurel-kind-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runtime = |d: &Path, patch: &str| {
+            std::fs::create_dir_all(d.join("patches")).unwrap();
+            for f in ["run.sh", "env.sh", "setup.sh"] {
+                std::fs::write(d.join(f), "").unwrap();
+            }
+            std::fs::write(d.join("patches/mesa.patch"), patch).unwrap();
+        };
+        runtime(&dir.join("xmem"), "one");
+        runtime(&dir.join("same"), "one");
+        runtime(&dir.join("own"), "two");
+        std::fs::create_dir_all(dir.join("nv/apps/victory/src")).unwrap();
+        std::fs::write(dir.join("nv/apps/victory/src/main.rs"), "Play(play::Play)").unwrap();
+        std::fs::create_dir_all(dir.join("win")).unwrap();
+        let mut l = Laurel { home: dir.clone(), cfg: Default::default() };
+        l.cfg.gpu = "amd".into();
+        l.cfg.xmem_dir = dir.join("xmem").display().to_string();
+        let b = |name: &str, runtime: &str| Build { id: name.into(), kind: "repo".into(), source: dir.join(name).display().to_string(), runtime: runtime.into(), ..Default::default() };
+        assert_eq!(kind(&l, &b("same", "")), Kind::Xmem);
+        assert_eq!(kind(&l, &b("own", "")), Kind::Own);
+        assert_eq!(root(&l, &b("own", "")), dir.join("own"));
+        assert_eq!(prefix_for(&l, &b("own", "")), dir.join("own/local/prefix"));
+        assert_eq!(kind(&l, &b("nv", "")), Kind::Plain);
+        assert_eq!(kind(&l, &b("win", "")), Kind::Xmem);
+        assert_eq!(kind(&l, &b("own", "xmem")), Kind::Xmem);
+        assert_eq!(kind(&l, &b("win", "own")), Kind::Xmem, "no runtime of its own to run on");
+        l.cfg.amd_runtime = "proton".into();
+        assert_eq!(kind(&l, &b("win", "")), Kind::Plain);
+        assert_eq!(kind(&l, &b("own", "")), Kind::Own, "its own runtime is not the Windows default");
+        // an own runtime gets none of xmem's part settings or prefix
+        l.cfg.xmem_off = vec!["radv".into(), "vkd3d".into()];
+        assert!(xmem_part_pairs(&l, &b("own", "")).is_empty());
+        // only Laurel's own prefixes, not in use, can be deleted (a Proton one with its compat folder)
+        assert_eq!(deletable(&l, &dir.join("prefixes/proton-ge/pfx")), Some(dir.join("prefixes/proton-ge")));
+        assert_eq!(deletable(&l, &dir.join("xmem/local/prefix")), None);
+        assert_eq!(slug("GE-Proton10-34"), "ge-proton10-34");
+        assert_eq!(slug("Proton - Experimental"), "proton-experimental");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A patch turned on is applied, turned off is taken back, and the rest of the repo is left alone.

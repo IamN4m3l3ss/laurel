@@ -79,6 +79,29 @@ component Sheet inherits Rectangle {
     }
 }
 
+/// A log in a box of its own: scrolls inside, and keeps to the newest line until scrolled up.
+component LogView inherits Rectangle {
+    in property <string> text;
+    background: Theme.base; border-radius: 8px; clip: true;
+    f := Flickable {
+        x: 10px; y: 8px; width: parent.width - 20px; height: parent.height - 16px;
+        content-width: self.width;
+        // in a layout, so the height is the wrapped one
+        content-height: lay.preferred-height;
+        // a binding: follows the end until a scroll replaces it (reopening the tab follows again)
+        content-y: min(0px, self.height - lay.preferred-height);
+        lay := VerticalLayout {
+            width: parent.width;
+            Text {
+                text: root.text == "" ? "nothing yet" : root.text;
+                color: root.text == "" ? Theme.muted : Theme.text;
+                // wrapped by Laurel to log-chars (a wrapping Text is measured unwrapped, so its end was cut off)
+                font-size: 11px; font-family: "monospace"; wrap: no-wrap;
+            }
+        }
+    }
+}
+
 export component App inherits Window {
     title: "Laurel";
     preferred-width: 1180px; preferred-height: 760px;
@@ -144,6 +167,10 @@ export component App inherits Window {
     in property <[Item]> sessions;
     in property <[Item]> leftovers;
     in property <[Group]> runtime-groups;
+    // characters per log line: the log box's width (the sheet less padding) over a monospace 11 px cell
+    out property <int> log-chars: max(40, floor((min(760px, root.width - 40px) - 56px) / max(1px, cell.preferred-width / 40)));
+    // the log font's cell, measured: 40 characters
+    cell := Text { visible: false; text: "0000000000000000000000000000000000000000"; font-size: 11px; font-family: "monospace"; }
     in property <[string]> switch-groups;
     in property <int> switch-group-index;
     in property <string> gpu-note;
@@ -519,14 +546,9 @@ export component App inherits Window {
             Rectangle { horizontal-stretch: 1; }
             Btn { ghost: true; text: "Open log folder"; clicked => { open-folder("logs"); } }
         }
-        if log-tab == 0: Rectangle {
-            background: Theme.base; border-radius: 8px; min-height: 400px;
-            Text { x: 10px; y: 8px; width: parent.width - 20px; text: game-log; color: Theme.text; font-size: 11px; font-family: "monospace"; wrap: word-wrap; }
-        }
-        if log-tab == 1: Rectangle {
-            background: Theme.base; border-radius: 8px; min-height: 400px;
-            Text { x: 10px; y: 8px; width: parent.width - 20px; text: jobs-log; color: Theme.text; font-size: 11px; font-family: "monospace"; wrap: word-wrap; }
-        }
+        // the sheet's height less its title, padding and the tab row: the log scrolls, not the sheet
+        if log-tab == 0: LogView { text: game-log; height: max(200px, root.height - 150px); }
+        if log-tab == 1: LogView { text: jobs-log; height: max(200px, root.height - 150px); }
         if log-tab == 2: VerticalLayout {
             for it in sessions: ItemView { item: it; act(k) => { item-act("session", k); } }
         }
