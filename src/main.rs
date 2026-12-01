@@ -5,6 +5,7 @@ mod firstrun;
 mod model;
 mod options;
 mod presets;
+mod runtime;
 mod saves;
 mod selfupdate;
 mod tasks;
@@ -24,7 +25,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-type Catalog = BTreeMap<String, (String, String)>;
+type Catalog = BTreeMap<String, model::Switch>;
 
 enum Async {
     GameDir(PathBuf),
@@ -34,6 +35,7 @@ enum Async {
     ExportTo(PathBuf),
     Leftovers(Vec<cleanup::Leftover>),
     Removed(String, Result<(), String>),
+    PatchFile(PathBuf),
 }
 
 struct State {
@@ -69,6 +71,14 @@ struct State {
     leftovers_note: String,
     /// A new Laurel is in place: used after a restart.
     restart_ready: Option<String>,
+    /// The builds offered in the top bar (those for this PC's card), by id.
+    visible: Vec<String>,
+    /// The switch manager's filter: "" (what you set), "*" (all) or a group.
+    switch_group: String,
+    /// The patch rows of the Runtime panel: (target, file) by row id.
+    patch_rows: Vec<(String, String)>,
+    /// Where an added patch goes (the picker answers later).
+    patch_target: String,
 }
 
 type S = Rc<RefCell<State>>;
@@ -100,7 +110,12 @@ fn icon(name: &str) -> Image {
 // ------------------------------------------------------------------------------- state helpers
 impl State {
     fn build(&self) -> Option<Build> {
-        self.l.current().cloned()
+        let cur = self.l.current().cloned()?;
+        if runtime::fits(&self.l, &cur) {
+            return Some(cur);
+        }
+        // the current build is for the other card: the first that fits, else the current (Status says why)
+        self.l.cfg.builds.iter().find(|b| runtime::fits(&self.l, b)).cloned().or(Some(cur))
     }
 
     fn catalog(&mut self, b: &Build) -> Catalog {
@@ -163,7 +178,7 @@ fn opt_row(st: &mut State, d: &options::Def, b: &Build, cat: &Catalog) -> Option
         }
         return None;
     }
-    if !options::readable(d, cat) {
+    if !options::readable(d, cat) || (d.id == "VICTORY_FSR_4K" && runtime::nvidia(l)) {
         return None;
     }
     if d.id == "VICTORY_FSR_4K" && !backend::fsr4_ready(l) {
@@ -257,35 +272,61 @@ fn settings_groups(st: &mut State, b: &Build, search: &str) -> Vec<Group> {
     out
 }
 
-fn switch_rows(st: &mut State, b: &Build, search: &str) -> (Vec<SwitchRow>, String) {
+/// The switch manager: every switch the build's code reads (with the comment above where it reads
+/// it) and the runtime's variables, by area, with your notes. Shows what you set, all, or one area.
+fn switch_rows(st: &mut State, b: &Build, search: &str) -> (Vec<SwitchRow>, String, Vec<SharedString>, i32) {
     let cat = st.catalog(b);
-    let shown: Vec<&str> = DEFS.iter().filter_map(|d| if let Target::Var(v) = d.target { Some(v) } else { None }).collect();
-    let rest: Vec<(&String, &(String, String))> = cat.iter().filter(|(k, _)| !shown.contains(&k.as_str())).collect();
-    let found: Vec<SwitchRow> = rest
+    // those with a place of their own (main screen, Settings groups) are not listed twice
+    let placed: Vec<&str> = DEFS.iter().filter_map(|d| if let Target::Var(v) = d.target { Some(v) } else { None }).collect();
+    let mut all: Vec<(String, String, String, String)> = cat
         .iter()
-        .filter(|(k, (doc, _))| !search.trim().is_empty() && matches(search, &[k.as_str(), doc.as_str()]))
-        .take(120)
-        .map(|(k, (doc, def))| {
-            let doc = if def.is_empty() { doc.clone() } else { format!("{doc} (default {def})") };
-            SwitchRow { name: ss(k.as_str()), value: ss(b.values.get(k.as_str()).cloned().unwrap_or_default()), doc: ss(if doc.len() > 220 { format!("{}…", &doc[..220]) } else { doc }) }
+        .filter(|(k, _)| !placed.contains(&k.as_str()))
+        .map(|(k, (doc, def, group))| (k.clone(), doc.clone(), def.clone(), if group.is_empty() { "Other".into() } else { group.clone() }))
+        .collect();
+    for (k, group, doc) in options::ENV_DOCS {
+        all.push((k.to_string(), doc.to_string(), String::new(), group.to_string()));
+    }
+    let area = |g: &str| g.split(" · ").next().unwrap_or(g).to_string();
+    let mut areas: Vec<String> = all.iter().map(|(_, _, _, g)| area(g)).collect();
+    areas.sort();
+    areas.dedup();
+    let mut choices = vec![ss("Set by you"), ss("All")];
+    choices.extend(areas.iter().map(ss));
+    let index = match st.switch_group.as_str() {
+        "" => 0,
+        "*" => 1,
+        g => areas.iter().position(|a| a == g).map(|i| i as i32 + 2).unwrap_or(0),
+    };
+    let notes = &st.l.cfg.notes;
+    let rows: Vec<SwitchRow> = all
+        .iter()
+        .filter(|(k, _, _, g)| match st.switch_group.as_str() {
+            "" => b.values.contains_key(k) || !search.trim().is_empty(),
+            "*" => true,
+            sel => area(g) == sel,
+        })
+        .filter(|(k, doc, _, g)| matches(search, &[k, doc, g, notes.get(k).map(String::as_str).unwrap_or("")]))
+        .take(150)
+        .map(|(k, doc, def, g)| {
+            let doc = if doc.len() > 260 { format!("{}…", &doc[..doc.char_indices().nth(260).map(|(i, _)| i).unwrap_or(doc.len())]) } else { doc.clone() };
+            SwitchRow {
+                name: ss(k),
+                value: ss(b.values.get(k).cloned().unwrap_or_default()),
+                doc: ss(if def.is_empty() { doc } else if doc.is_empty() { format!("default {def}") } else { format!("{doc} · default {def}") }),
+                group: ss(g),
+                note: ss(notes.get(k).cloned().unwrap_or_default()),
+                set: b.values.contains_key(k),
+            }
         })
         .collect();
-    let set: Vec<SwitchRow> = if search.trim().is_empty() {
-        rest.iter()
-            .filter(|(k, _)| b.values.contains_key(k.as_str()))
-            .map(|(k, (doc, _))| SwitchRow { name: ss(k.as_str()), value: ss(&b.values[k.as_str()]), doc: ss(if doc.len() > 160 { format!("{}…", &doc[..160]) } else { doc.clone() }) })
-            .collect()
-    } else {
-        found
-    };
     let note = if cat.is_empty() {
-        "This build's switches are not known (no source).".to_string()
-    } else if search.trim().is_empty() {
-        format!("{} more switches this build reads. Search to find one; those you set are listed here.", rest.len())
+        "This build's own switches are not known (no source); the runtime's are.".to_string()
+    } else if st.switch_group.is_empty() && search.trim().is_empty() {
+        format!("{} switches here; those you set are listed. Pick All or an area, or search. Descriptions come from the build's own code, so a new build brings its own.", all.len())
     } else {
-        format!("{} of {} match.", set.len(), rest.len())
+        format!("{} shown of {}.", rows.len(), all.len())
     };
-    (set, note)
+    (rows, note, choices, index)
 }
 
 fn global_rows(st: &State) -> Vec<Opt> {
@@ -303,33 +344,111 @@ fn global_rows(st: &State) -> Vec<Opt> {
         action: ss(action),
         chip: ss(""),
     };
-    let (git, url) = if backend::is_git(l) { ("updates from GitHub", model::XMEM_URL) } else { ("not connected to GitHub yet: Update connects it", "") };
-    let _ = url;
     vec![
         o("g:game", "Game folder", "your dump of the game".into(), 5, false, l.cfg.game_dir.clone(), ""),
         o("g:pickgame", "Choose the game folder", String::new(), 3, false, String::new(), "Choose…"),
-        o("g:xmem", "xmem runtime", git.into(), 5, false, l.xmem().display().to_string(), ""),
-        {
-            let conf = backend::run_conf(l);
-            let system = conf.lines().any(|x| x.trim() == "USE_SYSTEM_WINE=1");
-            let current = backend::conf_value(&conf, "PROTON");
-            let mut names = vec![ss("System Wine")];
-            let mut index = 0;
-            for (i, p) in backend::protons().iter().enumerate() {
-                names.push(ss(p.file_name().unwrap_or_default().to_string_lossy()));
-                if !system && current.as_deref() == Some(p.display().to_string().as_str()) {
-                    index = i as i32 + 1;
-                }
-            }
-            let mut w = o("g:wine", "Wine", "for every build; changing it needs Set up again (a new prefix)".into(), 1, false, String::new(), "");
-            w.choices = model(names);
-            w.index = index;
-            w
-        },
         o("g:autoupdate", "Update Laurel, xmem and repos", format!("checks GitHub at start and every 30 min; updates when idle (Laurel {})", selfupdate::current()), 0, l.cfg.auto_update, String::new(), ""),
         o("g:autobuild", "Build new repos", "as soon as they appear in repos/".into(), 0, l.cfg.auto_build, String::new(), ""),
         o("g:home", "Laurel folder", l.home.display().to_string(), 3, false, String::new(), "Open"),
     ]
+}
+
+fn opt(id: &str, label: &str, note: String, kind: i32) -> Opt {
+    Opt { id: ss(id), label: ss(label), note: ss(note), kind, choices: model(vec![]), index: 0, on: false, text: ss(""), enabled: true, action: ss(""), chip: ss("") }
+}
+
+/// The Runtime panel: the card, Wine or Proton, the prefix, patches, and xmem or the shader compiler.
+fn runtime_groups(st: &mut State) -> Vec<Group> {
+    let l = &st.l;
+    let nv = runtime::nvidia(l);
+    let mut groups = vec![];
+    let found = runtime::detect();
+    let mut gpu = opt("r:gpu", "Graphics card", format!("found here: {}. Changing it needs Set up again.", if found.is_empty() { "none".into() } else { found.join(", ") }), 1);
+    gpu.choices = model(vec![ss("AMD · xmem"), ss("NVIDIA · Proton")]);
+    gpu.index = if nv { 1 } else { 0 };
+    groups.push(Group { title: ss("GRAPHICS CARD"), note: ss(""), opts: model(vec![gpu]) });
+
+    let protons = backend::protons();
+    let wine = if nv {
+        let cur = runtime::nv_proton(l);
+        let mut w = opt("r:nvproton", "Proton", if cur.as_ref().is_some_and(|p| runtime::cachyos(p)) { "proton-cachyos crashed in NVIDIA's shader compiler before: Proton Experimental is safer".into() } else { "for every NVIDIA build".into() }, 1);
+        w.choices = model(protons.iter().map(|p| ss(p.file_name().unwrap_or_default().to_string_lossy())).collect());
+        w.index = cur.and_then(|c| protons.iter().position(|p| *p == c)).unwrap_or(0) as i32;
+        w
+    } else {
+        let conf = backend::run_conf(l);
+        let system = conf.lines().any(|x| x.trim() == "USE_SYSTEM_WINE=1");
+        let current = backend::conf_value(&conf, "PROTON");
+        let mut names = vec![ss("System Wine")];
+        let mut index = 0;
+        for (i, p) in protons.iter().enumerate() {
+            names.push(ss(p.file_name().unwrap_or_default().to_string_lossy()));
+            if !system && current.as_deref() == Some(p.display().to_string().as_str()) {
+                index = i as i32 + 1;
+            }
+        }
+        let mut w = opt("r:wine", "Wine", "for every build; another Wine wants its own prefix".into(), 1);
+        w.choices = model(names);
+        w.index = index;
+        w
+    };
+    groups.push(Group { title: ss("WINE"), note: ss(""), opts: model(vec![wine]) });
+
+    let list = runtime::list(l);
+    let cur = runtime::prefix(l);
+    let mut p = opt("r:prefix", "Prefix", util::tilde(&cur), 1);
+    p.choices = model(list.iter().map(|(n, _)| ss(n)).collect());
+    p.index = list.iter().position(|(_, path)| *path == cur).unwrap_or(0) as i32;
+    let mut new = opt("r:newprefix", "New prefix", if nv { "a fresh one; Proton fills it at the next start".into() } else { "a fresh one with xmem's Wine and DLLs, to try".into() }, 3);
+    new.action = ss("New prefix");
+    let mut open = opt("r:openprefix", "Open the prefix", String::new(), 3);
+    open.action = ss("Open");
+    groups.push(Group { title: ss("PREFIX"), note: ss(""), opts: model(vec![p, new, open]) });
+
+    // patches: xmem's (AMD), and the current build's
+    st.patch_rows.clear();
+    let mut targets: Vec<(String, String)> = vec![];
+    if !nv {
+        targets.push(("xmem".into(), "xmem".into()));
+    }
+    if let Some(b) = st.build().filter(|b| b.kind == "repo") {
+        targets.push((b.id.clone(), b.name.clone()));
+    }
+    for (target, name) in targets {
+        let mut rows = vec![];
+        for p in runtime::patches(&st.l, &target) {
+            let i = st.patch_rows.len();
+            st.patch_rows.push((target.clone(), p.name.clone()));
+            let mut r = opt(&format!("r:patch:{i}"), &p.name, p.state.to_string(), 0);
+            r.on = p.on;
+            rows.push(r);
+        }
+        let mut add = opt(&format!("r:addpatch:{target}"), "Add a patch", "a .patch file, applied with git apply".into(), 3);
+        add.action = ss("Add…");
+        let mut folder = opt(&format!("r:openpatches:{target}"), "Patch folder", util::tilde(runtime::patch_dir(&st.l, &target)), 3);
+        folder.action = ss("Open");
+        rows.push(add);
+        rows.push(folder);
+        groups.push(Group {
+            title: ss(format!("PATCHES · {}", name.to_uppercase())),
+            note: ss("Each is applied or taken back on its own, then the build is built again; nothing else in the repo is touched."),
+            opts: model(rows),
+        });
+    }
+
+    let l = &st.l;
+    if nv {
+        let mut d = opt("r:dxc", "DirectX shader compiler", if runtime::dxc_ready(l) { util::tilde(runtime::dxc_dir(l)) } else { "needed by NVIDIA builds".into() }, if runtime::dxc_ready(l) { 4 } else { 3 });
+        d.action = ss("Get");
+        d.chip = ss("in place");
+        d.on = true;
+        groups.push(Group { title: ss("SHADER COMPILER"), note: ss(""), opts: model(vec![d]) });
+    } else {
+        let mut x = opt("r:xmem", "xmem", if backend::is_git(l) { "updates from GitHub".into() } else { "not connected to GitHub yet: Update (Status) connects it".into() }, 5);
+        x.text = ss(util::tilde(l.xmem()));
+        groups.push(Group { title: ss("RUNTIME"), note: ss(""), opts: model(vec![x]) });
+    }
+    groups
 }
 
 // ----------------------------------------------------------------------------------- refresh
@@ -341,8 +460,11 @@ fn refresh(app: &App, st: &mut State) {
     };
     let l = &st.l;
     // top bar
-    app.set_profiles(model(l.cfg.builds.iter().map(|x| ss(&x.name)).collect()));
-    app.set_profile_index(l.cfg.builds.iter().position(|x| x.id == b.id).unwrap_or(0) as i32);
+    let visible: Vec<&Build> = l.cfg.builds.iter().filter(|x| runtime::fits(l, x)).collect();
+    app.set_profiles(model(visible.iter().map(|x| ss(&x.name)).collect()));
+    app.set_profile_index(visible.iter().position(|x| x.id == b.id).unwrap_or(0) as i32);
+    st.visible = visible.iter().map(|x| x.id.clone()).collect();
+    let l = &st.l;
     let mut list = presets::builtin();
     list.extend(presets::from_play_ps1(&l.source(&b), &b.name, backend::fsr4_ready(l)));
     list.extend(presets::own(&l.home.join("presets")));
@@ -362,9 +484,10 @@ fn refresh(app: &App, st: &mut State) {
     let game = l.game();
     let (gname, _, _) = model::game_info(&game);
     app.set_game_title(ss(if l.cfg.game_dir.is_empty() { "Choose your game under Builds".to_string() } else { gname }));
-    let wine = if !l.xmem().join("run.sh").exists() { "no runtime yet" } else if backend::run_conf(l).lines().any(|x| x.trim() == "USE_SYSTEM_WINE=1") { "System Wine" } else { "Proton" };
+    let nv_proton = runtime::nv_proton(l).and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_else(|| "no Proton".into());
+    let wine = if runtime::nvidia(l) { nv_proton.as_str() } else if !l.xmem().join("run.sh").exists() { "no runtime yet" } else if backend::run_conf(l).lines().any(|x| x.trim() == "USE_SYSTEM_WINE=1") { "System Wine" } else { "Proton" };
     let console = if b.console == "series-s" { "Series S" } else { "Series X" };
-    let kind = if b.kind == "xmem" { "xmem" } else { "on xmem" };
+    let kind = if b.kind == "xmem" { "xmem" } else if runtime::nvidia(l) { "NVIDIA" } else { "on xmem" };
     let kind = if b.name.eq_ignore_ascii_case(kind) { String::new() } else { format!(" · {kind}") };
     app.set_game_sub(ss(format!("{}{kind} · {wine} · {console}", b.name)));
     let art = game.join("xbs_splash.png");
@@ -468,12 +591,18 @@ fn refresh_sheet(app: &App, st: &mut State) {
             let search = app.get_search().to_string();
             let g = settings_groups(st, &b, &search);
             app.set_groups(model(g));
-            let (sw, note) = switch_rows(st, &b, &search);
+            let (sw, note, groups, index) = switch_rows(st, &b, &search);
             app.set_switches(model(sw));
             app.set_switches_note(ss(note));
+            app.set_switch_groups(model(groups));
+            app.set_switch_group_index(index);
             app.set_extra_env(ss(&b.extra));
         }
         "saves" => refresh_saves(app, st, &b),
+        "runtime" => {
+            let g = runtime_groups(st);
+            app.set_runtime_groups(model(g));
+        }
         "builds" => refresh_builds(app, st),
         "logs" => {
             app.set_log_tab(st.log_tab);
@@ -624,6 +753,9 @@ fn start_next(st: &mut State) {
             let url = st.updates.lock().unwrap().get("laurel").and_then(|(_, s)| s.get(1).cloned()).unwrap_or_default();
             selfupdate::command(&url)
         }
+        "prefix" => Some(runtime::prefix_command(l, Path::new(&id))),
+        "dxc" => Some(runtime::dxc_command(l)),
+        "patches" => runtime::patches_command(l, &id),
         "getxmem" => Some(backend::Cmd { argv: vec!["git".into(), "clone".into(), "--progress".into(), model::XMEM_URL.into(), l.home.join("xmem").display().to_string()], env: vec![], cwd: l.home.clone() }),
         "pull" => l.cfg.builds.iter().find(|b| b.id == id).map(|b| backend::Cmd {
             argv: vec![
@@ -700,10 +832,22 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
                 let added = st.l.discover();
                 st.l.save();
                 if st.l.cfg.auto_build {
-                    let new: Vec<String> = st.l.cfg.builds.iter().filter(|b| added.contains(&b.name) && !model::is_nvidia(&st.l.source(b))).map(|b| b.id.clone()).collect();
+                    let new: Vec<String> = st.l.cfg.builds.iter().filter(|b| added.contains(&b.name) && runtime::fits(&st.l, b)).map(|b| b.id.clone()).collect();
                     for id in new {
                         st.enqueue("build", &id);
                     }
+                }
+            }
+            "prefix" => {
+                // a prefix made here becomes the one builds run in (xmem's own is the default: no setting)
+                st.l.cfg.prefix = if Path::new(&id) == st.l.xmem().join("local/prefix") { String::new() } else { id.clone() };
+                st.l.save();
+            }
+            "patches" => {
+                // the patched repo is built again
+                if let Some(b) = st.l.cfg.builds.iter().find(|b| (id == "xmem" && b.kind == "xmem") || b.id == id) {
+                    let bid = b.id.clone();
+                    st.queue.push_front(("build".into(), bid));
                 }
             }
             "selfupdate" => {
@@ -762,13 +906,21 @@ fn play(st: &mut State) {
         st.flash("Choose your game first (Builds → Game folder)", false);
         return;
     }
+    if runtime::nvidia(&st.l) && !runtime::fits(&st.l, &b) {
+        st.flash("No NVIDIA build yet: Status → Get one", false);
+        return;
+    }
+    if runtime::nvidia(&st.l) && !runtime::dxc_ready(&st.l) {
+        st.enqueue("dxc", &b.id);
+    }
     if !st.l.exe(&b).exists() {
         st.enqueue("build", &b.id);
-        st.play_after = Some(b.id.clone());
-    } else {
+    }
+    if st.queue.is_empty() {
         launch(st, &b.id);
         return;
     }
+    st.play_after = Some(b.id.clone());
     start_next(st);
 }
 
@@ -922,6 +1074,21 @@ fn tick(app: &App, st: &mut State) {
                         Ok(_) => st.flash("Saves restored (yours were backed up first)", true),
                         Err(e) => st.flash(&format!("Restore failed: {e}"), false),
                     }
+                }
+            }
+            Async::PatchFile(p) => {
+                let dir = runtime::patch_dir(&st.l, &st.patch_target);
+                let _ = std::fs::create_dir_all(&dir);
+                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let name = if name.ends_with(".patch") { name } else { format!("{name}.patch") };
+                match std::fs::copy(&p, dir.join(&name)) {
+                    Ok(_) => {
+                        let target = st.patch_target.clone();
+                        st.enqueue("patches", &target);
+                        start_next(st);
+                        st.flash(&format!("Added {name}: applying it"), true);
+                    }
+                    Err(e) => st.flash(&format!("Could not add the patch: {e}"), false),
                 }
             }
             Async::Leftovers(v) => {
@@ -1086,8 +1253,8 @@ fn wire(app: &App, s: &S) {
         }};
     }
     cb!(on_profile_chosen, |st, app, i: i32| {
-        if let Some(b) = st.l.cfg.builds.get(i as usize) {
-            st.l.cfg.current = b.id.clone();
+        if let Some(id) = st.visible.get(i as usize).cloned() {
+            st.l.cfg.current = id;
             st.l.save();
             st.log_path = None;
             st.frame = None;
@@ -1131,6 +1298,18 @@ fn wire(app: &App, s: &S) {
         refresh_sheet(&app, st);
     });
     cb!(on_opt_toggled, |st, app, id: SharedString, v: bool| {
+        if let Some(i) = id.strip_prefix("r:patch:").and_then(|i| i.parse::<usize>().ok()) {
+            if let Some((target, name)) = st.patch_rows.get(i).cloned() {
+                let key = format!("{target}/{name}");
+                st.l.cfg.patches_off.retain(|x| x != &key);
+                if !v {
+                    st.l.cfg.patches_off.push(key);
+                }
+                st.l.save();
+                st.enqueue("patches", &target);
+                start_next(st);
+            }
+        }
         match id.as_str() {
             "g:autoupdate" => st.l.cfg.auto_update = v,
             "g:autobuild" => st.l.cfg.auto_build = v,
@@ -1150,7 +1329,29 @@ fn wire(app: &App, s: &S) {
         refresh(&app, st);
     });
     cb!(on_opt_chosen, |st, app, id: SharedString, i: i32| {
-        if id.as_str() == "g:wine" {
+        match id.as_str() {
+            "r:gpu" => {
+                st.l.cfg.gpu = if i == 1 { "nvidia".into() } else { "amd".into() };
+                st.flash(if i == 1 { "NVIDIA: builds run on Proton (Status shows what is needed)" } else { "AMD: builds run on xmem (Status shows what is needed)" }, true);
+            }
+            "r:nvproton" => {
+                if let Some(p) = backend::protons().get(i as usize) {
+                    st.l.cfg.nv_proton = p.display().to_string();
+                }
+            }
+            "r:prefix" => {
+                if let Some((_, p)) = runtime::list(&st.l).get(i as usize).cloned() {
+                    if runtime::nvidia(&st.l) {
+                        st.l.cfg.nv_prefix = p.display().to_string();
+                    } else {
+                        st.l.cfg.prefix = if p == st.l.xmem().join("local/prefix") { String::new() } else { p.display().to_string() };
+                    }
+                }
+            }
+            _ => {}
+        }
+        st.l.save();
+        if id.as_str() == "g:wine" || id.as_str() == "r:wine" {
             let protons = backend::protons();
             if i == 0 {
                 backend::set_conf(&st.l, "PROTON", None);
@@ -1173,7 +1374,10 @@ fn wire(app: &App, s: &S) {
     cb!(on_opt_text, |st, app, id: SharedString, t: SharedString| {
         match id.as_str() {
             "g:game" => st.l.cfg.game_dir = t.trim().to_string(),
-            "g:xmem" => st.l.cfg.xmem_dir = t.trim().to_string(),
+            "g:xmem" | "r:xmem" => {
+                let t = t.trim();
+                st.l.cfg.xmem_dir = match t.strip_prefix("~/") { Some(rest) => util::home().join(rest).display().to_string(), None => t.to_string() };
+            }
             _ => {}
         }
         st.l.save();
@@ -1190,6 +1394,34 @@ fn wire(app: &App, s: &S) {
                 start_next(st);
             }
             "g:pickgame" => pick(st, "Your dump of the game", true, Async::GameDir),
+            "r:newprefix" => {
+                let dir = runtime::prefixes_dir(&st.l).join(format!("prefix-{}", util::stamp()));
+                if runtime::nvidia(&st.l) {
+                    st.l.cfg.nv_prefix = dir.join("pfx").display().to_string();
+                    st.l.save();
+                    st.flash("New prefix: Proton makes it at the next start", true);
+                } else {
+                    st.enqueue("prefix", &dir.display().to_string());
+                    start_next(st);
+                }
+            }
+            "r:openprefix" => {
+                let p = runtime::prefix(&st.l);
+                util::open(if p.exists() { p } else { runtime::prefixes_dir(&st.l) });
+            }
+            "r:dxc" => {
+                st.enqueue("dxc", &st.l.cfg.current.clone());
+                start_next(st);
+            }
+            x if x.starts_with("r:addpatch:") => {
+                st.patch_target = x["r:addpatch:".len()..].to_string();
+                pick(st, "A patch (.patch)", false, Async::PatchFile);
+            }
+            x if x.starts_with("r:openpatches:") => {
+                let d = runtime::patch_dir(&st.l, &x["r:openpatches:".len()..]);
+                let _ = std::fs::create_dir_all(&d);
+                util::open(&d);
+            }
             "g:home" => util::open(&st.l.home),
             _ => {}
         }
@@ -1220,7 +1452,16 @@ fn wire(app: &App, s: &S) {
             "runtime" if !st.l.xmem().join("run.sh").exists() => st.enqueue("getxmem", "xmem"),
             "runtime" | "wine" => st.enqueue("setup", &cur),
             "game" => pick(st, "Your dump of the game", true, Async::GameDir),
-            "build" | "shaders" | "warm" => st.enqueue(&key, &cur),
+            "prefix" => {
+                let p = runtime::prefix(&st.l).display().to_string();
+                st.enqueue("prefix", &p);
+            }
+            "dxc" => st.enqueue("dxc", &cur),
+            "nvbuild" => st.enqueue("clone", runtime::NVIDIA_FORK),
+            "build" | "shaders" | "warm" => {
+                let id = st.build().map(|b| b.id).unwrap_or(cur);
+                st.enqueue(&key, &id);
+            }
             _ => {}
         }
         start_next(st);
@@ -1238,6 +1479,23 @@ fn wire(app: &App, s: &S) {
             }
         });
         refresh(&app, st);
+    });
+    cb!(on_switch_group, |st, app, i: i32| {
+        st.switch_group = match i {
+            0 => String::new(),
+            1 => "*".into(),
+            _ => app.get_switch_groups().row_data(i as usize).map(|g| g.to_string()).unwrap_or_default(),
+        };
+        refresh_sheet(&app, st);
+    });
+    cb!(on_switch_note, |st, app, name: SharedString, note: SharedString| {
+        if note.trim().is_empty() {
+            st.l.cfg.notes.remove(name.as_str());
+        } else {
+            st.l.cfg.notes.insert(name.to_string(), note.trim().to_string());
+        }
+        st.l.save();
+        refresh_sheet(&app, st);
     });
     cb!(on_extra_edited, |st, app, v: SharedString| {
         st.edit(|b| b.extra = v.trim().to_string());
@@ -1304,7 +1562,7 @@ fn wire(app: &App, s: &S) {
                 let added = st.l.discover();
                 st.l.save();
                 if st.l.cfg.auto_build {
-                    let new: Vec<String> = st.l.cfg.builds.iter().filter(|b| added.contains(&b.name) && !model::is_nvidia(&st.l.source(b))).map(|b| b.id.clone()).collect();
+                    let new: Vec<String> = st.l.cfg.builds.iter().filter(|b| added.contains(&b.name) && runtime::fits(&st.l, b)).map(|b| b.id.clone()).collect();
                     for id in new {
                         st.enqueue("build", &id);
                     }
@@ -1336,6 +1594,12 @@ fn wire(app: &App, s: &S) {
                 }
             }
             ("session", path) => util::open(path),
+            ("gpu", g) => {
+                st.l.cfg.gpu = g.to_string();
+                st.l.save();
+                app.set_sheet(ss(""));
+                st.flash(if g == "nvidia" { "NVIDIA: next, choose your game (Builds), then Status → Get one" } else { "AMD: next, choose your game (Builds), then Status → Get xmem" }, true);
+            }
             ("clean", "find") => find_leftovers(st),
             ("clean", i) => {
                 if let Some(item) = i.parse::<usize>().ok().and_then(|i| st.leftovers.get(i)).cloned() {
@@ -1418,6 +1682,22 @@ fn wire(app: &App, s: &S) {
     });
 }
 
+/// First start, card not chosen: the choice comes before anything is fetched or set up.
+fn ask_gpu(app: &App, st: &State, force: bool) {
+    if force || runtime::gpu(&st.l).is_empty() {
+        let found = runtime::detect();
+        app.set_gpu_suggested(ss(runtime::suggested()));
+        app.set_gpu_note(ss(if found.is_empty() {
+            "No graphics card was found on the PCI bus.".to_string()
+        } else if found.iter().all(|g| *g == "intel" || *g == "other") {
+            format!("Found: {}. Only AMD and NVIDIA cards are supported.", found.join(", "))
+        } else {
+            format!("Found: {}.", found.join(", "))
+        }));
+        app.set_sheet(ss("gpu"));
+    }
+}
+
 fn new_state() -> State {
     let mut l = Laurel::load();
     let first = l.cfg.builds.is_empty();
@@ -1461,6 +1741,10 @@ fn new_state() -> State {
         last_slow: Instant::now() - Duration::from_secs(5),
         last_update_check: None,
         restart_ready: None,
+        visible: vec![],
+        switch_group: String::new(),
+        patch_rows: vec![],
+        patch_target: String::new(),
         leftovers: vec![],
         leftovers_note: "Look for old logs, crash dumps, what removed builds left, and old setups' prefixes and folders.".into(),
     }
@@ -1534,6 +1818,9 @@ fn main() -> Result<(), slint::PlatformError> {
         wire(&app, &s);
         win.set_size(slint::PhysicalSize::new(w as u32, h as u32));
         app.set_sheet(ss(args.get(3).cloned().unwrap_or_default()));
+        if args.get(3).map(String::as_str) == Some("gpu") {
+            ask_gpu(&app, &s.borrow(), true);
+        }
         app.set_search(ss(args.get(4).cloned().unwrap_or_default()));
         refresh(&app, &mut s.borrow_mut());
         app.show()?;
@@ -1566,6 +1853,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let s: S = Rc::new(RefCell::new(new_state()));
     wire(&app, &s);
     refresh(&app, &mut s.borrow_mut());
+    ask_gpu(&app, &s.borrow(), false);
     let timer = slint::Timer::default();
     {
         let s = s.clone();

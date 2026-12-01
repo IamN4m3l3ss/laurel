@@ -7,7 +7,7 @@ export struct Opt { id: string, label: string, note: string, kind: int, choices:
 export struct Group { title: string, note: string, opts: [Opt] }
 export struct Check { key: string, ok: bool, title: string, detail: string, action: string }
 export struct Item { key: string, title: string, detail: string, icon: image, action: string, primary: bool, current: bool }
-export struct SwitchRow { name: string, value: string, doc: string }
+export struct SwitchRow { name: string, value: string, doc: string, group: string, note: string, set: bool }
 
 // One option: its control chosen by kind.
 component OptView inherits Row {
@@ -21,7 +21,7 @@ component OptView inherits Row {
     dim: !opt.enabled;
     if opt.kind == 0: Toggle { y: (parent.height - self.height) / 2; checked: opt.on; enabled: opt.enabled; toggled(v) => { root.toggled(opt.id, v); } }
     if opt.kind == 1: Select { width: 150px; y: (parent.height - self.height) / 2; choices: opt.choices; index: opt.index; enabled: opt.enabled; chosen(i) => { root.chosen(opt.id, i); } }
-    if opt.kind == 5: Field { width: 300px; y: (parent.height - self.height) / 2; text: opt.text; enabled: opt.enabled; accepted(t) => { root.text-done(opt.id, t); } }
+    if opt.kind == 5: Field { width: 270px; y: (parent.height - self.height) / 2; text: opt.text; enabled: opt.enabled; accepted(t) => { root.text-done(opt.id, t); } }
     if opt.kind == 2: Field { width: 150px; y: (parent.height - self.height) / 2; text: opt.text; enabled: opt.enabled; accepted(t) => { root.text-done(opt.id, t); } }
     if opt.kind == 3: Btn { y: (parent.height - self.height) / 2; text: opt.action; primary: true; enabled: opt.enabled; clicked => { root.action(opt.id); } }
     if opt.kind == 4: Chip { y: (parent.height - self.height) / 2; text: opt.chip; state: opt.on ? "good" : ""; }
@@ -143,6 +143,11 @@ export component App inherits Window {
     in property <string> jobs-log;
     in property <[Item]> sessions;
     in property <[Item]> leftovers;
+    in property <[Group]> runtime-groups;
+    in property <[string]> switch-groups;
+    in property <int> switch-group-index;
+    in property <string> gpu-note;
+    in property <string> gpu-suggested;
     in property <string> leftovers-note;
 
     callback profile-chosen(int);
@@ -167,6 +172,8 @@ export component App inherits Window {
     callback build-remove();
     callback logs-tab(int);
     callback open-folder(string);
+    callback switch-group(int);
+    callback switch-note(string, string);
 
     VerticalLayout {
         // ------------------------------------------------------------------ top bar
@@ -186,6 +193,7 @@ export component App inherits Window {
             IconBtn { icon: @image-url("icons/gear.svg"); label: "Settings"; active: sheet == "settings"; clicked => { sheet = "settings"; opened("settings"); } }
             IconBtn { icon: @image-url("icons/save.svg"); label: "Saves"; active: sheet == "saves"; clicked => { sheet = "saves"; opened("saves"); } }
             IconBtn { icon: @image-url("icons/layers.svg"); label: "Builds"; active: sheet == "builds"; clicked => { sheet = "builds"; opened("builds"); } }
+            IconBtn { icon: @image-url("icons/chip.svg"); label: "Runtime"; active: sheet == "runtime"; clicked => { sheet = "runtime"; opened("runtime"); } }
             IconBtn { icon: @image-url("icons/terminal.svg"); label: "Logs"; active: sheet == "logs"; clicked => { sheet = "logs"; opened("logs"); } }
         }
 
@@ -349,16 +357,22 @@ export component App inherits Window {
                 }
             }
         }
-        SectionTitle { text: "ALL SWITCHES"; height: 26px; vertical-alignment: bottom; }
-        Text { text: switches-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
-        for s in switches: HorizontalLayout {
-            spacing: 10px; min-height: 34px;
-            VerticalLayout {
-                alignment: center; horizontal-stretch: 1;
-                Text { text: s.name; color: Theme.text; font-size: Theme.normal; overflow: elide; }
-                if s.doc != "": Text { text: s.doc; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+        HorizontalLayout {
+            height: 34px; spacing: 8px;
+            SectionTitle { text: "SWITCHES"; vertical-alignment: center; horizontal-stretch: 1; }
+            Select { width: 200px; y: 2px; choices: switch-groups; index: switch-group-index; chosen(i) => { switch-group(i); } }
+        }
+        Text { text: switches-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
+        for s in switches: VerticalLayout {
+            spacing: 3px; padding-top: 6px; padding-bottom: 6px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: s.name; color: s.set ? Theme.accent : Theme.text; font-size: Theme.normal; font-weight: s.set ? 700 : 400; overflow: elide; vertical-alignment: center; min-width: 0px; horizontal-stretch: 1; }
+                Chip { text: s.group; y: 4px; }
+                Field { width: 130px; text: s.value; placeholder: "not set"; accepted(t) => { switch-edited(s.name, t); } }
             }
-            Field { width: 120px; y: 2px; text: s.value; placeholder: "not set"; accepted(t) => { switch-edited(s.name, t); } }
+            if s.doc != "": Text { text: s.doc; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
+            Field { height: 26px; text: s.note; placeholder: "your note (kept for every build)"; accepted(t) => { switch-note(s.name, t); } }
         }
         Row {
             label: "More environment"; note: "Anything else, as NAME=value pairs.";
@@ -443,6 +457,53 @@ export component App inherits Window {
             chosen(id, idx) => { opt-chosen(id, idx); }
             text-done(id, t) => { opt-text(id, t); }
             action(id) => { opt-action(id); }
+        }
+    }
+
+    if sheet == "runtime": Sheet {
+        title: "Runtime";
+        panel-width: 680px;
+        close => { sheet = ""; }
+        Text {
+            text: "What runs your builds, one piece at a time: the card (which decides the launch path), Wine or Proton, the prefix, and patches.";
+            color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px;
+        }
+        for g in runtime-groups: VerticalLayout {
+            spacing: 0px;
+            SectionTitle { text: g.title; height: 26px; vertical-alignment: bottom; }
+            if g.note != "": Text { text: g.note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
+            for o[i] in g.opts: VerticalLayout {
+                if i > 0: Rectangle { height: 1px; background: Theme.border.with-alpha(0.6); }
+                OptView {
+                    opt: o;
+                    toggled(id, v) => { opt-toggled(id, v); }
+                    chosen(id, idx) => { opt-chosen(id, idx); }
+                    text-done(id, t) => { opt-text(id, t); }
+                    action(id) => { opt-action(id); }
+                }
+            }
+        }
+    }
+
+    if sheet == "gpu": Rectangle {
+        background: #000a;
+        TouchArea { }
+        Rectangle {
+            width: 560px; height: 250px;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            background: Theme.window; border-radius: 16px; border-width: 1px; border-color: Theme.border;
+            VerticalLayout {
+                padding: 24px; spacing: 12px;
+                Text { text: "Which graphics card does this PC have?"; color: Theme.text; font-size: 20px; font-weight: 800; }
+                Text { text: "It decides how builds run: on AMD with xmem's patched driver, on NVIDIA with Proton. You can change it later under Runtime."; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                Text { text: gpu-note; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 12px;
+                    Btn { text: "AMD (Radeon)"; height: 44px; font-size: 15px; primary: gpu-suggested != "nvidia"; horizontal-stretch: 1; clicked => { item-act("gpu", "amd"); } }
+                    Btn { text: "NVIDIA (GeForce)"; height: 44px; font-size: 15px; primary: gpu-suggested == "nvidia"; horizontal-stretch: 1; clicked => { item-act("gpu", "nvidia"); } }
+                }
+            }
         }
     }
 

@@ -197,7 +197,7 @@ pub fn signature(b: &Build) -> String {
 }
 
 /// Puts a preset on a build. Returns what was left out (switches the build does not read).
-pub fn apply(b: &mut Build, p: &Preset, catalog: &BTreeMap<String, (String, String)>) -> Vec<String> {
+pub fn apply(b: &mut Build, p: &Preset, catalog: &BTreeMap<String, crate::model::Switch>) -> Vec<String> {
     let mut skipped = vec![];
     let mut values: BTreeMap<String, String> =
         b.values.iter().filter(|(k, _)| KEEP.contains(&k.as_str()) && !p.values.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();

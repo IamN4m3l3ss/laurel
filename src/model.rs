@@ -76,11 +76,36 @@ pub struct Config {
     pub builds: Vec<Build>,
     /// Repos removed from the list: not picked up again from repos/.
     pub ignored: Vec<String>,
+    /// "amd" or "nvidia" (the launch path); empty until chosen (runtime::gpu reads an AMD setup as AMD).
+    pub gpu: String,
+    /// The Wine prefix AMD builds run in (empty: xmem's own); NVIDIA's, and the Proton NVIDIA uses.
+    pub prefix: String,
+    pub nv_prefix: String,
+    pub nv_proton: String,
+    /// Patches turned off, as "<target>/<file>" (target: "xmem" or a build's id).
+    pub patches_off: Vec<String>,
+    /// Your notes on switches, shared by every build that reads them.
+    pub notes: BTreeMap<String, String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { version: 1, current: String::new(), game_dir: String::new(), xmem_dir: String::new(), auto_update: true, auto_build: true, builds: vec![], ignored: vec![] }
+        Config {
+            version: 1,
+            current: String::new(),
+            game_dir: String::new(),
+            xmem_dir: String::new(),
+            auto_update: true,
+            auto_build: true,
+            builds: vec![],
+            ignored: vec![],
+            gpu: String::new(),
+            prefix: String::new(),
+            nv_prefix: String::new(),
+            nv_proton: String::new(),
+            patches_off: vec![],
+            notes: BTreeMap::new(),
+        }
     }
 }
 
@@ -273,7 +298,32 @@ pub fn game_info(game: &Path) -> (String, String, String) {
 
 // ------------------------------------------------------------------------ switches from source
 /// Every VICTORY_* switch a repo's code reads, with the comment above where it is read and its default.
-pub fn scan_catalog(src: &Path, cache: &Path) -> BTreeMap<String, (String, String)> {
+/// A switch a build's code reads: its comment (doc), its default, and where it is read (group).
+pub type Switch = (String, String, String);
+
+/// "crates/victory-gpu/src/memory.rs" → "Graphics · memory": the part of the program a switch belongs to.
+pub fn group_of(src: &Path, file: &Path) -> String {
+    let rel = file.strip_prefix(src).unwrap_or(file);
+    let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+    let krate = parts.get(1).map(String::as_str).unwrap_or("");
+    let area = match krate.trim_start_matches("victory-") {
+        "gpu" => "Graphics",
+        "hle" => "System",
+        "shader" => "Shaders",
+        "loader" => "Loader",
+        "core" => "Core",
+        "pipeline" => "Pipelines",
+        "formats" => "Formats",
+        "game" => "Game",
+        _ if parts.first().is_some_and(|p| p == "apps") => "App",
+        other => other,
+    };
+    // the module: the file's folder below src/, else the file itself
+    let module = parts.iter().skip_while(|p| *p != "src").nth(1).map(|m| m.trim_end_matches(".rs").to_string()).unwrap_or_default();
+    if module.is_empty() || module == "lib" || module == "main" { area.to_string() } else { format!("{area} · {module}") }
+}
+
+pub fn scan_catalog(src: &Path, cache: &Path) -> BTreeMap<String, Switch> {
     let mut files = vec![];
     fn walk(p: &Path, out: &mut Vec<PathBuf>) {
         let Ok(rd) = std::fs::read_dir(p) else { return };
@@ -295,7 +345,7 @@ pub fn scan_catalog(src: &Path, cache: &Path) -> BTreeMap<String, (String, Strin
     #[derive(Serialize, Deserialize)]
     struct Cached {
         stamp: f64,
-        vars: BTreeMap<String, (String, String)>,
+        vars: BTreeMap<String, Switch>,
     }
     if let Ok(c) = serde_json::from_str::<Cached>(&read(cache)) {
         if c.stamp == stamp {
@@ -304,7 +354,7 @@ pub fn scan_catalog(src: &Path, cache: &Path) -> BTreeMap<String, (String, Strin
     }
     let var_re = regex::Regex::new(r#"var(?:_os)?\(\s*"(VICTORY_[A-Z0-9_]+)"\s*\)(?:[^;\n]{0,120}?unwrap_or(?:_else)?\(\s*(?:\|_\|\s*)?"([^"]*)")?"#).unwrap();
     let mention_re = regex::Regex::new(r"`?(VICTORY_[A-Z0-9_]+)").unwrap();
-    let mut found: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut found: BTreeMap<String, Switch> = BTreeMap::new();
     let mut mentions: BTreeMap<String, String> = BTreeMap::new();
     for f in files {
         let text = read(&f);
@@ -331,6 +381,9 @@ pub fn scan_catalog(src: &Path, cache: &Path) -> BTreeMap<String, (String, Strin
                 }
                 if e.1.is_empty() {
                     e.1 = default;
+                }
+                if e.2.is_empty() {
+                    e.2 = group_of(src, &f);
                 }
             }
             if line.trim_start().starts_with("//") && line.contains("VICTORY_") {

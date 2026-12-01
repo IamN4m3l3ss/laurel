@@ -5,6 +5,7 @@
 //! wineserver). run.sh takes another victory.exe through EXE=, and VAR=value arguments after the mode
 //! override its own settings: every build gets Laurel's saves folder and shared cache, both outside xmem.
 use crate::model::{self, Build, Laurel, XMEM_URL};
+use crate::runtime;
 use crate::util::{self, read, win};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -265,19 +266,32 @@ pub fn vars(b: &Build) -> Vec<(String, String)> {
 fn pairs(l: &Laurel, b: &Build) -> Vec<String> {
     // first, so a VICTORY_CACHE_DIR among the build's own values still wins
     let mut p = vec![format!("VICTORY_CACHE_DIR={}", win(l.cache(b)))];
+    // a prefix chosen in Runtime: run.sh exports what it is given after its own settings
+    if !l.cfg.prefix.is_empty() {
+        p.push(format!("WINEPREFIX={}", l.cfg.prefix));
+    }
     p.extend(vars(b).into_iter().map(|(k, v)| format!("{k}={v}")));
     p.push(format!("VICTORY_DATA_DIR={}", win(l.saves(b))));
     p
 }
 
-fn fg_pairs(l: &Laurel, b: &Build) -> Vec<String> {
+/// lsfg-vk set up by environment, when frame generation is on (a Vulkan layer: any card).
+pub fn fg_env(l: &Laurel, b: &Build) -> Vec<(String, String)> {
     if b.fg <= 1 || !lsfg_status(l).0 {
         return vec![];
     }
-    vec!["DISABLE_LSFGVK=0".into(), "LSFGVK_ENV=1".into(), format!("LSFGVK_MULTIPLIER={}", b.fg), format!("LSFGVK_DLL_PATH={}", lossless_dll().unwrap().display())]
+    let s = |k: &str, v: String| (k.to_string(), v);
+    vec![s("DISABLE_LSFGVK", "0".into()), s("LSFGVK_ENV", "1".into()), s("LSFGVK_MULTIPLIER", b.fg.to_string()), s("LSFGVK_DLL_PATH", lossless_dll().unwrap().display().to_string())]
+}
+
+fn fg_pairs(l: &Laurel, b: &Build) -> Vec<String> {
+    fg_env(l, b).into_iter().map(|(k, v)| format!("{k}={v}")).collect()
 }
 
 pub fn command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
+    if runtime::nvidia(l) && matches!(mode, "shaders" | "warm" | "play") {
+        return runtime::nv_command(l, b, mode);
+    }
     let x = l.xmem();
     repair_conf(l);
     let _ = std::fs::create_dir_all(l.cache(b));
@@ -299,10 +313,11 @@ git remote set-url origin "$2"
 echo "fetching xmem"
 git fetch -q origin main
 git reset -q --hard FETCH_HEAD
-for p in "$3"/*.patch; do [ -f "$p" ] || continue; echo "applying $(basename "$p")"; git apply "$p"; done
+shift 2
+for p in "$@"; do echo "applying $(basename "$p")"; git apply "$p"; done
 echo "xmem at $(git log -1 --format='%h %s')"
 XWIN_ACCEPT_LICENSE=true ./setup.sh"#,
-                vec![x.display().to_string(), s(XMEM_URL), l.home.join("patches/xmem").display().to_string()],
+                [vec![x.display().to_string(), s(XMEM_URL)], runtime::enabled_patches(l, "xmem")].concat(),
             ),
             env: vec![],
             cwd: x,
@@ -418,14 +433,20 @@ pub fn launch(l: &Laurel, b: &Build) -> std::io::Result<(Child, PathBuf)> {
 }
 
 pub fn stop(l: &Laurel) {
+    if runtime::nvidia(l) {
+        runtime::nv_stop(l);
+        return;
+    }
     let _ = Command::new("bash")
-        .args(["-c", r#"source "$1/env.sh" >/dev/null 2>&1; "$WINESERVER_BIN" -k"#, "laurel"])
+        .args(["-c", r#"source "$1/env.sh" >/dev/null 2>&1; export WINEPREFIX="$2"; "$WINESERVER_BIN" -k"#, "laurel"])
         .arg(l.xmem())
+        .arg(runtime::prefix(l))
         .status();
 }
 
 pub fn game_running() -> bool {
-    Command::new("pgrep").args(["-f", r"victory\.exe run|whiplash-nvidia\.exe run"]).stdout(Stdio::null()).status().is_ok_and(|s| s.success())
+    // run: xmem's way; play: the NVIDIA fork's
+    Command::new("pgrep").args(["-f", r"(victory|whiplash-nvidia)\.exe (run|play)"]).stdout(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 pub fn latest_log(l: &Laurel, b: &Build) -> Option<PathBuf> {
@@ -541,11 +562,14 @@ pub struct CheckRow {
 }
 
 pub fn checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
+    if runtime::nvidia(l) {
+        return nv_checks(l, b);
+    }
     let row = |key: &str, ok: bool, title: &str, detail: String, action: &str| CheckRow { key: key.into(), ok, title: title.into(), detail, action: action.into() };
     let mut out = vec![];
     let x = l.xmem();
     if !x.join("run.sh").exists() {
-        out.push(row("runtime", false, "Runtime", format!("no xmem at {}", x.display()), "Get xmem"));
+        out.push(row("runtime", false, "Runtime", format!("no xmem at {}", util::tilde(&x)), "Get xmem"));
         return out;
     }
     let built = runtime_built(l);
@@ -572,17 +596,27 @@ pub fn checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
         let proton = conf_value(&conf, "PROTON").and_then(|p| Path::new(&p).file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_else(|| "auto".into());
         out.push(row("wine", true, "Wine", format!("Proton: {proton}"), ""));
     }
+    let pre = runtime::prefix(l);
+    let pok = runtime::prefix_ready(l);
+    out.push(row("prefix", pok, "Prefix", if pok { util::tilde(&pre) } else { format!("{}: not made or without xmem's DLLs", util::tilde(&pre)) }, if pok { "" } else { "Make" }));
+    game_and_build(l, b, &mut out);
+    out
+}
+
+/// The rows both paths have: the game, the build, shaders and pipelines.
+fn game_and_build(l: &Laurel, b: &Build, out: &mut Vec<CheckRow>) {
+    let row = |key: &str, ok: bool, title: &str, detail: String, action: &str| CheckRow { key: key.into(), ok, title: title.into(), detail, action: action.into() };
     let game = l.game();
     let (_, gexe, _) = model::game_info(&game);
     let gok = !l.cfg.game_dir.is_empty() && game.join(&gexe).exists();
-    out.push(row("game", gok, "Game", if gok { game.display().to_string() } else { "choose your dump".into() }, if gok { "" } else { "Choose" }));
+    out.push(row("game", gok, "Game", if gok { util::tilde(&game) } else { "choose your dump".into() }, if gok { "" } else { "Choose" }));
     let exe = l.exe(b);
     let have = exe.exists();
-    let nvidia = b.kind == "repo" && model::is_nvidia(&l.source(b));
+    let other = !runtime::fits(l, b);
     let detail = if have {
         format!("built {}", chrono::DateTime::from_timestamp(util::mtime(&exe) as i64, 0).map(|d| d.with_timezone(&chrono::Local).format("%d %b %H:%M").to_string()).unwrap_or_default())
-    } else if nvidia {
-        "an NVIDIA build: not built automatically".into()
+    } else if other {
+        format!("{} build: not built automatically", if runtime::nvidia(l) { "an AMD" } else { "an NVIDIA" })
     } else {
         "not built yet".into()
     };
@@ -601,6 +635,27 @@ pub fn checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
     let detail = if known > 0 { format!("{} of {} made ahead", made.min(known), known) } else if made > 0 { format!("{made} made ahead") } else { "none made ahead".into() };
     let detail = if book > 0 { format!("{detail} · book {}", util::human(book)) } else { format!("{detail} · nothing recorded") };
     out.push(row("warm", made > 0 || book == 0, "Pipelines", detail, if book > 0 { "Warm" } else { "" }));
+}
+
+/// NVIDIA: no xmem. Proton, the launcher, the shader compiler, then what every build has.
+fn nv_checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
+    let row = |key: &str, ok: bool, title: &str, detail: String, action: &str| CheckRow { key: key.into(), ok, title: title.into(), detail, action: action.into() };
+    let mut out = vec![];
+    match runtime::nv_proton(l) {
+        Some(p) if runtime::cachyos(&p) => out.push(row("proton", false, "Proton", format!("{}: crashed in NVIDIA's shader compiler before; Proton Experimental is safer (Runtime)", p.file_name().unwrap_or_default().to_string_lossy()), "")),
+        Some(p) => out.push(row("proton", true, "Proton", p.file_name().unwrap_or_default().to_string_lossy().to_string(), "")),
+        None => out.push(row("proton", false, "Proton", "none installed: install Proton Experimental in Steam".into(), "")),
+    }
+    let umu = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("umu-run").is_file()));
+    out.push(row("launcher", true, "Launcher", if umu { "umu-run".into() } else { "proton run (umu-launcher is the usual way)".into() }, ""));
+    let dxc = runtime::dxc_ready(l);
+    out.push(row("dxc", dxc, "Compiler", if dxc { "DirectX shader compiler in place".into() } else { "the DirectX shader compiler is needed".into() }, if dxc { "" } else { "Get" }));
+    out.push(row("prefix", true, "Prefix", util::tilde(runtime::prefix(l)), ""));
+    if !runtime::fits(l, b) {
+        out.push(row("nvbuild", false, "Build", "no NVIDIA build yet".into(), "Get one"));
+        return out;
+    }
+    game_and_build(l, b, &mut out);
     out
 }
 

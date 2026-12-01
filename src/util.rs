@@ -6,6 +6,15 @@ pub fn home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))
 }
 
+/// A path for showing: under home as ~/…
+pub fn tilde(p: impl AsRef<std::path::Path>) -> String {
+    let p = p.as_ref();
+    match p.strip_prefix(home()) {
+        Ok(rest) if home() != PathBuf::from("/") => format!("~/{}", rest.display()),
+        _ => p.display().to_string(),
+    }
+}
+
 pub fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config"))
 }

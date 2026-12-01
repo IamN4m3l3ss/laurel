@@ -145,9 +145,27 @@ pub fn is_on(b: &Build, d: &Def) -> bool {
 }
 
 /// Whether a build's code reads a switch (all of them, when nothing is known of the build).
-pub fn readable(d: &Def, catalog: &BTreeMap<String, (String, String)>) -> bool {
+pub fn readable(d: &Def, catalog: &BTreeMap<String, crate::model::Switch>) -> bool {
     match d.target {
         Target::Var(v) => catalog.is_empty() || catalog.contains_key(v),
         _ => true,
     }
 }
+
+/// Runtime variables (drivers, Wine, overlays) with what they do: offered with every build's own
+/// switches, in the switch manager. (name, group, description)
+pub const ENV_DOCS: &[(&str, &str, &str)] = &[
+    ("RADV_PERFTEST", "Runtime · RADV", "Experimental RADV features, comma-separated. xmem's run.sh already adds nosam."),
+    ("RADV_DEBUG", "Runtime · RADV", "RADV debugging options, comma-separated (for example nocache or hang)."),
+    ("MESA_SHADER_CACHE_DISABLE", "Runtime · RADV", "true: no shader cache on disk for Mesa (every run compiles again)."),
+    ("VKD3D_CONFIG", "Runtime · vkd3d-proton", "vkd3d-proton options, comma-separated."),
+    ("VKD3D_DEBUG", "Runtime · vkd3d-proton", "vkd3d-proton's log level: none, err, warn, fixme, info or trace."),
+    ("VKD3D_SHADER_DEBUG", "Runtime · vkd3d-proton", "The log level of vkd3d-proton's shader compiler."),
+    ("WINEDEBUG", "Runtime · Wine", "Wine's log channels, for example -all (quiet) or +seh."),
+    ("WINEFSYNC", "Runtime · Wine", "1: fsync for Wine's waits (xmem's env.sh turns it on)."),
+    ("PROTON_LOG", "Runtime · Proton", "1: Proton writes a log to ~/steam-<id>.log (NVIDIA path). It grows fast."),
+    ("MANGOHUD_CONFIG", "Runtime · Overlay", "MangoHud settings inline, over its config file (for example fps_limit=60)."),
+    ("LSFGVK_FLOW_SCALE", "Runtime · Frame generation", "lsfg-vk: the scale motion is estimated at, 0.25 to 1 (lower is faster)."),
+    ("LSFGVK_PERFORMANCE_MODE", "Runtime · Frame generation", "lsfg-vk: 1 uses its lighter model."),
+    ("LSFGVK_PACING_MODE", "Runtime · Frame generation", "lsfg-vk: how generated frames are paced."),
+];
