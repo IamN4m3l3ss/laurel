@@ -344,7 +344,7 @@ fn refresh(app: &App, st: &mut State) {
     app.set_profiles(model(l.cfg.builds.iter().map(|x| ss(&x.name)).collect()));
     app.set_profile_index(l.cfg.builds.iter().position(|x| x.id == b.id).unwrap_or(0) as i32);
     let mut list = presets::builtin();
-    list.extend(presets::from_play_ps1(&l.source(&b), &b.name));
+    list.extend(presets::from_play_ps1(&l.source(&b), &b.name, backend::fsr4_ready(l)));
     list.extend(presets::own(&l.home.join("presets")));
     let label = presets::label(&b, &list);
     let mut names: Vec<SharedString> = vec![];
@@ -1495,6 +1495,14 @@ fn main() -> Result<(), slint::PlatformError> {
     // git never asks for a password (update checks of private remotes just fail quietly)
     unsafe { std::env::set_var("GIT_TERMINAL_PROMPT", "0") };
     let args: Vec<String> = std::env::args().collect();
+    // laurel --presets <repo>: the presets a repo's scripts/play.ps1 gives (to check the parser)
+    if args.get(1).map(String::as_str) == Some("--presets") {
+        let repo = PathBuf::from(args.get(2).cloned().unwrap_or_default());
+        for p in presets::from_play_ps1(&repo, "repo", true) {
+            println!("{}\t{}", p.name, p.values.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" "));
+        }
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("--check-update") {
         let how = match selfupdate::install() {
             selfupdate::Install::AppImage(p) => format!("AppImage {}", p.display()),

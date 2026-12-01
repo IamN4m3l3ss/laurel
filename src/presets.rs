@@ -57,62 +57,110 @@ pub fn builtin() -> Vec<Preset> {
 
 /// The presets a repo's scripts/play.ps1 describes: its base settings with its normal and -Safe
 /// branches, and -RayTracing.
-pub fn from_play_ps1(src: &Path, build_name: &str) -> Vec<Preset> {
-    let text = read(src.join("scripts/play.ps1")).replace('\r', "");
-    if text.is_empty() {
-        return vec![];
-    }
-    let pair = regex::Regex::new(r"(VICTORY_[A-Z0-9_]+)\s*=\s*'([^']*)'").unwrap();
-    let mut base = BTreeMap::new();
-    if let Some(start) = text.find("$settings = @{") {
-        let block = &text[start..];
-        let end = block.find("\n}").unwrap_or(block.len());
-        for c in pair.captures_iter(&block[..end]) {
-            base.insert(c[1].to_string(), c[2].to_string());
+/// The body of the `{ ... }` block whose opening brace is at `open`, with the index after its `}`.
+/// Braces inside quoted strings do not count.
+fn block(text: &str, open: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    let (mut depth, mut quote) = (0usize, None::<u8>);
+    for (i, &c) in bytes.iter().enumerate().skip(open) {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == b'\'' || c == b'"' => quote = Some(c),
+            None if c == b'{' => depth += 1,
+            None if c == b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&text[open + 1..i], i + 1));
+                }
+            }
+            None => {}
         }
     }
-    let branch = |cond: &str| -> (BTreeMap<String, String>, BTreeMap<String, String>) {
-        // if ($Cond) { ... } else { ... }
-        let mut yes = BTreeMap::new();
-        let mut no = BTreeMap::new();
-        if let Some(i) = text.find(&format!("if (${cond})")) {
-            let rest = &text[i..];
-            let open = rest.find('{').unwrap_or(0);
-            let close = rest[open..].find('}').map(|c| open + c).unwrap_or(rest.len());
-            for c in regex::Regex::new(r"\$settings\.(VICTORY_[A-Z0-9_]+)\s*=\s*'([^']*)'").unwrap().captures_iter(&rest[open..close]) {
-                yes.insert(c[1].to_string(), c[2].to_string());
-            }
-            let after = &rest[close..];
-            if let Some(e) = after.find("else") {
-                if e < 12 {
-                    let o = after.find('{').unwrap_or(0);
-                    let c2 = after[o..].find('}').map(|c| o + c).unwrap_or(after.len());
-                    for c in regex::Regex::new(r"\$settings\.(VICTORY_[A-Z0-9_]+)\s*=\s*'([^']*)'").unwrap().captures_iter(&after[o..c2]) {
-                        no.insert(c[1].to_string(), c[2].to_string());
-                    }
+    None
+}
+
+fn assignments(body: &str, into: &mut BTreeMap<String, String>) {
+    // `$settings.VICTORY_X = '1'`, or `VICTORY_X = '1'` inside the `@{ }` hashtable; values that
+    // are not quoted literals (paths the script works out) are left to the runtime
+    let re = regex::Regex::new(r"(?:\$settings\.)?(VICTORY_[A-Z0-9_]+)\s*=\s*'([^']*)'").unwrap();
+    for c in re.captures_iter(body) {
+        into.insert(c[1].to_string(), c[2].to_string());
+    }
+}
+
+/// What a switch of play.ps1 sets: (when it is given, when it is not). Every `if ($X) { }`
+/// (with its `else { }`) and every `if (-not $X) { }` counts, nested ones too.
+fn branch(text: &str, cond: &str) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let (mut yes, mut no) = (BTreeMap::new(), BTreeMap::new());
+    let re = regex::Regex::new(&format!(r"if\s*\(\s*(-not\s+)?\${cond}\s*\)\s*\{{")).unwrap();
+    for m in re.captures_iter(text) {
+        let negated = m.get(1).is_some();
+        let open = m.get(0).unwrap().end() - 1;
+        let Some((body, after)) = block(text, open) else { continue };
+        assignments(body, if negated { &mut no } else { &mut yes });
+        let rest = &text[after..];
+        let trimmed = rest.trim_start();
+        if let Some(e) = trimmed.strip_prefix("else") {
+            let e = e.trim_start();
+            if e.starts_with('{') {
+                let open = text.len() - e.len();
+                if let Some((body, _)) = block(text, open) {
+                    assignments(body, if negated { &mut yes } else { &mut no });
                 }
             }
         }
-        (yes, no)
-    };
+    }
+    (yes, no)
+}
+
+/// The presets a repo's scripts/play.ps1 describes: its base settings with its normal and -Safe
+/// sides, -RayTracing and -S70 (which needs FSR 4, set up by Laurel's "Set up FSR 4").
+pub fn from_play_ps1(src: &Path, build_name: &str, fsr4: bool) -> Vec<Preset> {
+    parse_play_ps1(&read(src.join("scripts/play.ps1")), build_name, fsr4)
+}
+
+fn parse_play_ps1(text: &str, build_name: &str, fsr4: bool) -> Vec<Preset> {
+    let text = text.replace('\r', "");
+    let mut base = BTreeMap::new();
+    if let Some(start) = text.find("$settings = @{") {
+        if let Some((body, _)) = block(&text, start + "$settings = @".len()) {
+            assignments(body, &mut base);
+        }
+    }
     if base.is_empty() {
         return vec![];
     }
-    let (safe, normal) = branch("Safe");
-    let (rt, _) = branch("RayTracing");
-    let mut out = vec![];
+    let preset = |name: String, desc: &str, values: BTreeMap<String, String>| Preset {
+        name,
+        desc: desc.into(),
+        console: "series-x".into(),
+        values,
+        extra: String::new(),
+        origin: Origin::Repo,
+    };
+    let (safe, normal) = branch(&text, "Safe");
+    let (rt, _) = branch(&text, "RayTracing");
+    let (s70, _) = branch(&text, "S70");
     let mut normal_set = base.clone();
-    normal_set.extend(normal.clone());
-    out.push(Preset { name: format!("{build_name}: as its authors play"), desc: "The settings of the repo's scripts/play.ps1.".into(), console: "series-x".into(), values: normal_set.clone(), extra: String::new(), origin: Origin::Repo });
+    normal_set.extend(normal);
+    let mut out = vec![preset(format!("{build_name}: as its authors play"), "The settings of the repo's scripts/play.ps1.", normal_set.clone())];
     if !safe.is_empty() {
         let mut s = base.clone();
         s.extend(safe);
-        out.push(Preset { name: format!("{build_name}: safe"), desc: "play.ps1 -Safe: without its newest, faster ways (try it when something breaks).".into(), console: "series-x".into(), values: s, extra: String::new(), origin: Origin::Repo });
+        out.push(preset(format!("{build_name}: safe"), "play.ps1 -Safe: without its newest, faster ways (try it when something breaks).", s));
     }
     if !rt.is_empty() {
-        let mut s = normal_set;
+        let mut s = normal_set.clone();
         s.extend(rt);
-        out.push(Preset { name: format!("{build_name}: ray tracing"), desc: "play.ps1 -RayTracing.".into(), console: "series-x".into(), values: s, extra: String::new(), origin: Origin::Repo });
+        out.push(preset(format!("{build_name}: ray tracing"), "play.ps1 -RayTracing.", s));
+    }
+    if !s70.is_empty() {
+        let mut s = normal_set;
+        s.extend(s70);
+        // its FidelityFX folder is the runtime's FSR 4 files: without them the preset says so
+        let name = if fsr4 { format!("{build_name}: S70") } else { format!("{build_name}: S70 (set up FSR 4 first)") };
+        out.push(preset(name, "play.ps1 -S70: 1440p output, FSR 4 at 0.6667 scale, frame generation, info panel.", s));
     }
     out
 }
@@ -180,5 +228,89 @@ pub fn label(b: &Build, all: &[Preset]) -> String {
         b.preset.clone()
     } else {
         format!("{} (changed)", b.preset)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // victory-proton's scripts/play.ps1, its settings part
+    const PROTON: &str = r#"
+$settings = @{
+    VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
+    VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
+    VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
+    VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_D3D12_DRED = 'light'
+    VICTORY_PORT_DESCRIPTORS = '1'; VICTORY_PORT_CONSTANTS = '1'; VICTORY_PORT_PRIVATE = '1'; VICTORY_PORT_CBV = '1'
+    VICTORY_FRAME_INTERVAL_MS = '16.667'; VICTORY_PIPELINE_WAIT_MS = '30'
+}
+# Characters stretched to a point without it (the title writes skinning constants after it sends).
+if (-not $Safe) { $settings.VICTORY_CARD_STEPS_LEARN = '1' }
+if ($S70) {
+    if (-not $FidelityFX -or -not (Test-Path (Join-Path $FidelityFX 'amd_fidelityfx_upscaler_dx12.dll'))) {
+        Write-Host "-S70 needs -FidelityFX <folder with amd_fidelityfx_upscaler_dx12.dll>."; exit 1
+    }
+    $settings.VICTORY_OUTPUT = '2560x1440'; $settings.VICTORY_UPSCALER = '7'; $settings.VICTORY_FFX_SCALE = '0.6667'
+    $settings.VICTORY_FIDELITYFX_DIR = (Resolve-Path $FidelityFX).Path; $settings.VICTORY_FIDELITYFX_FRAMEGEN = '1'
+    $settings.VICTORY_AMBIENT_REFLECT = '1'; $settings.VICTORY_CARD_BUFFERS_MIN_KB = '64'; $settings.VICTORY_PANEL = '1'
+}
+if ($Safe) {
+    $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
+} else {
+    $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
+}
+if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
+"#;
+
+    fn get<'a>(ps: &'a [Preset], suffix: &str) -> &'a BTreeMap<String, String> {
+        &ps.iter().find(|p| p.name.ends_with(suffix)).unwrap_or_else(|| panic!("no preset {suffix}")).values
+    }
+
+    fn has(v: &BTreeMap<String, String>, pairs: &[(&str, &str)]) {
+        for (k, val) in pairs {
+            assert_eq!(v.get(&format!("VICTORY_{k}")).map(String::as_str), Some(*val), "VICTORY_{k}");
+        }
+    }
+
+    fn lacks(v: &BTreeMap<String, String>, keys: &[&str]) {
+        for k in keys {
+            assert!(!v.contains_key(&format!("VICTORY_{k}")), "VICTORY_{k} should not be set");
+        }
+    }
+
+    #[test]
+    fn victory_proton_play_ps1() {
+        let ps = parse_play_ps1(PROTON, "p", true);
+        assert_eq!(ps.len(), 4);
+        let base = [("TEXTURE_NO_WAIT", "1"), ("PIPELINE_WAIT_MS", "30"), ("FRAME_INTERVAL_MS", "16.667"), ("D3D12_DRED", "light")];
+        let normal = get(&ps, "as its authors play");
+        has(normal, &base);
+        has(normal, &[("CARD_STEPS_LEARN", "1"), ("THIN", "1"), ("JOIN_PARTS", "8"), ("UPLOAD_AHEAD", "1")]);
+        lacks(normal, &["UNDER_WIDE", "OUTPUT"]);
+        let safe = get(&ps, ": safe");
+        has(safe, &base);
+        has(safe, &[("UNDER_WIDE", "0"), ("LAND_ECHO", "0")]);
+        lacks(safe, &["CARD_STEPS_LEARN", "THIN"]);
+        let rt = get(&ps, "ray tracing");
+        has(rt, &[("CARD_STEPS_LEARN", "1"), ("THIN", "1"), ("BVH_BUILDER", "1")]);
+        let s70 = get(&ps, ": S70");
+        has(s70, &[("CARD_STEPS_LEARN", "1"), ("THIN", "1")]);
+        has(s70, &[("OUTPUT", "2560x1440"), ("UPSCALER", "7"), ("FFX_SCALE", "0.6667"), ("FIDELITYFX_FRAMEGEN", "1"), ("AMBIENT_REFLECT", "1"), ("CARD_BUFFERS_MIN_KB", "64"), ("PANEL", "1")]);
+        lacks(s70, &["FIDELITYFX_DIR"]);
+    }
+
+    #[test]
+    fn s70_says_when_fsr4_is_missing() {
+        let ps = parse_play_ps1(PROTON, "p", false);
+        assert!(ps.iter().any(|p| p.name == "p: S70 (set up FSR 4 first)"));
+    }
+
+    #[test]
+    fn braces_in_strings_and_nesting() {
+        let t = "$settings = @{ VICTORY_A = '1' }\nif ($X) {\n  Write-Host \"{not a block}\"\n  if ($Y) { $settings.VICTORY_B = '2' }\n  $settings.VICTORY_C = '3'\n}\n";
+        let (yes, _) = branch(t, "X");
+        assert_eq!(yes.get("VICTORY_B").map(String::as_str), Some("2"));
+        assert_eq!(yes.get("VICTORY_C").map(String::as_str), Some("3"));
     }
 }
