@@ -156,7 +156,7 @@ impl State {
         if runtime::fits(&self.l, &cur) {
             return Some(cur);
         }
-        // the current build is for the other card: the first that fits, else the current (Status says why)
+        // xmem's own build on NVIDIA: the first other build, else it (Status says why)
         self.l.cfg.builds.iter().find(|b| runtime::fits(&self.l, b)).cloned().or(Some(cur))
     }
 
@@ -563,6 +563,25 @@ fn set_wine(st: &mut State, proton: Option<PathBuf>) {
         }
     }
     st.l.save();
+}
+
+/// A newer GE-Proton was downloaded: it replaces the one in use, and the prefix moves to it.
+fn ge_updated(st: &mut State, id: &str) {
+    let (tag, old) = id.split_once('\t').unwrap_or((id, ""));
+    let new = backend::protons().into_iter().find(|p| p.file_name().is_some_and(|n| n == tag));
+    let old = Some(PathBuf::from(old)).filter(|p| p.file_name().is_some_and(|n| runtime::ge_version(&n.to_string_lossy()).is_some()));
+    let (Some(new), Some(old)) = (new, old) else {
+        st.flash(&format!("{tag} is installed: choose it under Runtime"), true);
+        return;
+    };
+    st.prefix_sizes.clear();
+    if let Some(p) = runtime::move_to_ge(&mut st.l, &old, &new) {
+        // the runtime's DLLs back into the prefix, over what the new Wine's first start puts there
+        st.enqueue("prefix", &p.display().to_string());
+        start_next(st);
+    }
+    st.l.save();
+    st.flash(&format!("{tag} in use; your prefix moved to it ({} stays installed)", old.file_name().unwrap_or_default().to_string_lossy()), true);
 }
 
 /// GE-Proton 11-15 for the current build: chosen when installed, else downloaded (then chosen).
@@ -1061,18 +1080,15 @@ fn refresh_builds(app: &App, st: &mut State) {
             let src = l.source(x);
             let exe = l.exe(x);
             let up = ups.get(if x.kind == "xmem" { "xmem" } else { &x.id });
-            let nvidia = x.kind == "repo" && model::is_nvidia(&src);
             let state = if !src.exists() {
                 "source missing".to_string()
             } else if exe.exists() {
                 format!("built · {}", exe.file_name().unwrap_or_default().to_string_lossy())
-            } else if nvidia {
-                "NVIDIA build: not built automatically".into()
             } else {
                 "not built".into()
             };
             let git = if src.join(".git").exists() { " · git" } else { "" };
-            let (action, primary) = if up.is_some() { ("Update", true) } else if !exe.exists() && src.exists() { ("Build", !nvidia) } else { ("Rebuild", false) };
+            let (action, primary) = if up.is_some() { ("Update", true) } else if !exe.exists() && src.exists() { ("Build", true) } else { ("Rebuild", false) };
             Item {
                 key: ss(&x.id),
                 title: ss(format!("{}{}", x.name, if x.kind == "xmem" { "  (the runtime)" } else { "" })),
@@ -1140,19 +1156,45 @@ fn start_next(st: &mut State) {
                 Some((u, b)) => (u.to_string(), Some(b.trim_end_matches('/').to_string())),
                 None => (id.clone(), None),
             };
-            let mut name = url.trim_end_matches('/').trim_end_matches(".git").rsplit('/').next().unwrap_or("repo").to_string();
+            let mut parts = url.trim_end_matches('/').trim_end_matches(".git").rsplit('/');
+            let mut name = parts.next().unwrap_or("repo").to_string();
+            let owner = parts.next().unwrap_or("").to_string();
+            let taken = |n: &str| l.home.join("repos").join(n).symlink_metadata().is_ok();
+            // this very repo (and branch) cloned already: said, not cloned twice
+            let norm = |u: &str| u.trim().trim_end_matches('/').trim_end_matches(".git").to_lowercase();
+            let same = |n: &str| {
+                let dir = l.home.join("repos").join(n);
+                let origin = std::process::Command::new("git").arg("-C").arg(&dir).args(["remote", "get-url", "origin"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+                let head = std::process::Command::new("git").arg("-C").arg(&dir).args(["rev-parse", "--abbrev-ref", "HEAD"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+                origin.is_some_and(|o| norm(&o) == norm(&url)) && branch.as_ref().is_none_or(|b| head.as_deref() == Some(b.as_str()))
+            };
+            let already = std::fs::read_dir(l.home.join("repos")).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_string()).find(|n| same(n));
             // the same repo again, on another branch: a folder of its own beside the first
             if let Some(b) = &branch {
-                if l.home.join("repos").join(&name).exists() {
+                if taken(&name) {
                     name = format!("{name}-{}", b.replace(['/', ' '], "-"));
                 }
+            }
+            // another fork with the same name (many are called VIctory): named after its owner too,
+            // instead of git failing on a folder that is there
+            if taken(&name) && !owner.is_empty() {
+                name = format!("{name}-{owner}");
+            }
+            let base = name.clone();
+            let mut n = 2;
+            while taken(&name) {
+                name = format!("{base}-{n}");
+                n += 1;
             }
             let mut argv: Vec<String> = vec!["git".into(), "clone".into(), "--progress".into(), "--filter=blob:none".into()];
             if let Some(b) = branch {
                 argv.extend(["-b".into(), b]);
             }
             argv.extend([url, l.home.join("repos").join(name).display().to_string()]);
-            Some(backend::Cmd { argv, env: vec![], cwd: l.home.clone() })
+            match already {
+                Some(n) => Some(backend::Cmd { argv: vec!["bash".into(), "-c".into(), r#"echo "$1 is added already (repos/$1)""#.into(), "laurel".into(), n], env: vec![], cwd: l.home.clone() }),
+                None => Some(backend::Cmd { argv, env: vec![], cwd: l.home.clone() }),
+            }
         }
         "branch" => {
             let (bid, branch) = id.split_once('\t').unwrap_or((&id, ""));
@@ -1177,7 +1219,12 @@ fn start_next(st: &mut State) {
         }
         "ffx" => Some(runtime::ffx_command(l)),
         "controller" => Some(runtime::ps_xinput_command(l, id == "1")),
-        "ge" => Some(runtime::ge_command()),
+        // id: the release to update to; empty for Get GE (the newest seen, else GE-Proton 11-15)
+        "ge" => Some(runtime::ge_command(&match id.split_once('\t') {
+            Some((tag, _)) => tag.to_string(),
+            None if id.is_empty() => runtime::ge_to_get(),
+            None => id.clone(),
+        })),
         "xwin" => Some(backend::Cmd { argv: vec!["cargo".into(), "install".into(), "--locked".into(), "cargo-xwin".into()], env: vec![], cwd: l.home.clone() }),
         "getxmem" => Some(backend::Cmd { argv: vec!["git".into(), "clone".into(), "--progress".into(), model::XMEM_URL.into(), l.home.join("xmem").display().to_string()], env: vec![], cwd: l.home.clone() }),
         "pull" => l.cfg.builds.iter().find(|b| b.id == id).map(|b| {
@@ -1275,7 +1322,7 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
                 let added = st.l.discover();
                 st.l.save();
                 if st.l.cfg.auto_build {
-                    let new: Vec<String> = st.l.cfg.builds.iter().filter(|b| added.contains(&b.name) && runtime::fits(&st.l, b)).map(|b| b.id.clone()).collect();
+                    let new: Vec<String> = st.l.cfg.builds.iter().filter(|b| added.contains(&b.id) && runtime::fits(&st.l, b)).map(|b| b.id.clone()).collect();
                     for id in new {
                         st.enqueue("build", &id);
                     }
@@ -1306,6 +1353,7 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
                     st.l.save();
                 }
             }
+            "ge" if !id.is_empty() => ge_updated(st, &id),
             "ge" => use_ge(st),
             "controller" => st.prefix_sizes.clear(),
             "splitcache" => {
@@ -1479,6 +1527,8 @@ fn check_updates(st: &mut State) {
     let x = st.l.xmem();
     let repos: Vec<(String, PathBuf)> = st.l.cfg.builds.iter().filter(|b| b.kind == "repo").map(|b| (b.id.clone(), st.l.source(b))).filter(|(_, p)| p.join(".git").exists()).collect();
     std::thread::spawn(move || {
+        // GE-Proton: only looked up here; Status offers Update, nothing applies it by itself
+        let _ = runtime::ge_check();
         match selfupdate::check() {
             Some((label, url)) => {
                 ups.lock().unwrap().insert("laurel".into(), (1, vec![label, url]));
@@ -1560,11 +1610,31 @@ fn tick(app: &App, st: &mut State) {
                 st.l.save();
             }
             Async::LinkRepo(p) => {
-                let at = st.l.home.join("repos").join(p.file_name().unwrap_or_default());
-                let _ = std::os::unix::fs::symlink(&p, &at);
+                let repos = st.l.home.join("repos");
+                let real = std::fs::canonicalize(&p).ok();
+                // removed earlier: it may come back now that it is asked for again
+                st.l.cfg.ignored.retain(|i| std::fs::canonicalize(i).ok() != real && Path::new(i) != p.as_path());
+                // a link to it already there, or a free name (another repo can have the same one)
+                let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                let mut at = repos.join(&name);
+                let mut n = 2;
+                while at.symlink_metadata().is_ok() && std::fs::canonicalize(&at).ok() != real {
+                    at = repos.join(format!("{name}-{n}"));
+                    n += 1;
+                }
+                if at.symlink_metadata().is_err() {
+                    let _ = std::os::unix::fs::symlink(&p, &at);
+                }
                 let added = st.l.discover();
                 st.l.save();
-                st.flash(&if added.is_empty() { "No buildable repo found there".to_string() } else { format!("Added {}", added.join(", ")) }, !added.is_empty());
+                let names: Vec<String> = st.l.cfg.builds.iter().filter(|b| added.contains(&b.id)).map(|b| b.name.clone()).collect();
+                if st.l.cfg.auto_build {
+                    for id in added.iter().filter(|id| st.l.cfg.builds.iter().any(|b| &&b.id == id && runtime::fits(&st.l, b))).cloned().collect::<Vec<_>>() {
+                        st.enqueue("build", &id);
+                    }
+                    start_next(st);
+                }
+                st.flash(&if names.is_empty() { "No buildable repo found there".to_string() } else { format!("Added {}", names.join(", ")) }, !names.is_empty());
             }
             Async::SavesFolder(p) => {
                 if let (Some(b), Some(root)) = (&b, saves::locate(&p, &title)) {
@@ -2171,6 +2241,15 @@ fn wire(app: &App, s: &S) {
             "dxc" => st.enqueue("dxc", &cur),
             "xwin" => st.enqueue("xwin", &cur),
             "ge" => use_ge(st),
+            // only from this button: a new Proton touches the prefix, so never by itself
+            "geupdate" => {
+                // the one in use now, kept with the job: on Auto the newest installed is "in use",
+                // which is the new one once it is downloaded
+                if let (Some(tag), Some(old)) = (runtime::ge_update(&st.l), runtime::ge_in_use(&st.l)) {
+                    st.enqueue("ge", &format!("{tag}\t{}", old.display()));
+                    start_next(st);
+                }
+            }
             "copydeps" => {
                 let cmd = st.deps_cmd.clone();
                 copy_text(st, &cmd, "Copied: paste it in a terminal and run it, then come back");
@@ -2280,7 +2359,7 @@ fn wire(app: &App, s: &S) {
                 let added = st.l.discover();
                 st.l.save();
                 if st.l.cfg.auto_build {
-                    let new: Vec<String> = st.l.cfg.builds.iter().filter(|b| added.contains(&b.name) && runtime::fits(&st.l, b)).map(|b| b.id.clone()).collect();
+                    let new: Vec<String> = st.l.cfg.builds.iter().filter(|b| added.contains(&b.id) && runtime::fits(&st.l, b)).map(|b| b.id.clone()).collect();
                     for id in new {
                         st.enqueue("build", &id);
                     }
@@ -2392,9 +2471,14 @@ fn wire(app: &App, s: &S) {
             let home = st.l.home.clone();
             let src = PathBuf::from(&gone.source);
             // a clone Laurel made (a real folder right in repos/) goes; a linked repo stays where it is
-            let cloned = src.parent() == Some(home.join("repos").as_path()) && src.symlink_metadata().is_ok_and(|m| m.is_dir());
+            let in_repos = src.parent() == Some(home.join("repos").as_path());
+            let cloned = in_repos && src.symlink_metadata().is_ok_and(|m| m.is_dir());
+            let linked = in_repos && src.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink());
             if cloned {
                 let _ = std::fs::remove_dir_all(&src);
+            } else if linked {
+                // the link only (remove_file never follows it): the folder stays where it is
+                let _ = std::fs::remove_file(&src);
             } else {
                 st.l.cfg.ignored.push(gone.source.clone());
             }
@@ -2590,7 +2674,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 "{}	{}	{}	prefix {}	{}",
                 b.name,
                 kind_label(runtime::kind(&l, b)),
-                if runtime::fits(&l, b) { "for this card" } else { "other card" },
+                if runtime::fits(&l, b) { "shown" } else { "hidden (xmem on NVIDIA)" },
                 util::tilde(runtime::prefix_for(&l, b)),
                 set
             );

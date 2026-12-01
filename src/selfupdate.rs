@@ -70,7 +70,7 @@ pub fn command(url: &str) -> Option<Cmd> {
             argv: vec![
                 "bash".into(),
                 "-c".into(),
-                r#"set -e; echo "fetching the new Laurel"; curl -fL --progress-bar -o "$1.new" "$2"; chmod 755 "$1.new"; mv -f "$1.new" "$1"; echo "Laurel updated""#.into(),
+                r#"set -e; echo "fetching the new Laurel"; curl -fL --progress-bar -o "$1.new" "$2"; if [ "$(head -c 4 "$1.new" | od -An -c | tr -d ' ')" != '177ELF' ]; then rm -f "$1.new"; echo "the download is not an AppImage: Laurel was not changed"; exit 1; fi; chmod 755 "$1.new"; mv -f "$1.new" "$1"; echo "Laurel updated""#.into(),
                 "laurel".into(),
                 path.display().to_string(),
                 url.into(),

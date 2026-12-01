@@ -207,10 +207,11 @@ pub fn has_play(src: &Path) -> bool {
     read(src.join("apps/victory/src/main.rs")).contains("Play(play::Play)")
 }
 
-/// Whether a build belongs to the card Laurel runs for (the xmem build is AMD's runtime itself).
+/// Whether a build is listed and used: all of them, but xmem's own on NVIDIA (it is AMD's runtime).
+/// Nothing is guessed from a repo's name: a fork the guess put on the other card was built and then
+/// shown nowhere.
 pub fn fits(l: &Laurel, b: &Build) -> bool {
-    let nv = b.kind == "repo" && model::is_nvidia(&l.source(b));
-    if nvidia(l) { nv } else { !nv }
+    !(nvidia(l) && b.kind == "xmem")
 }
 
 // ---------------------------------------------------------------------------------- prefixes
@@ -533,6 +534,7 @@ pub fn move_command(l: &Laurel, to: &Path) -> Cmd {
     let keep = util::data_home().join("laurel-prefixes");
     let body = r#"set -e
 link=$1; new=$2; keep=$3
+command -v rsync >/dev/null || { echo "moving needs rsync: install it (e.g. sudo pacman -S rsync, sudo apt install rsync). Nothing was moved."; exit 1; }
 real=$(readlink -f "$link")
 mkdir -p "$new"
 new=$(readlink -f "$new")
@@ -860,30 +862,146 @@ echo "shader compiler ready""#;
     }
 }
 
-/// The Wine AMD builds run on by default: GE-Proton 11-15, whose wineserver already has the change
-/// xmem patches into one (so xmem's own wineserver is not needed with it).
+/// The Wine AMD builds run on by default: GE-Proton 11-15 or newer, whose wineserver already has the
+/// change xmem patches into one (so xmem's own wineserver is not needed with it).
 pub const GE: &str = "GE-Proton11-15";
-const GE_URL: &str = "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-15/GE-Proton11-15-x86_64";
+const GE_RELEASES: &str = "https://github.com/GloriousEggroll/proton-ge-custom/releases/download";
 
-pub fn ge() -> Option<PathBuf> {
-    crate::backend::protons().into_iter().find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(GE)))
+/// "GE-Proton11-15" → (11, 15).
+pub fn ge_version(name: &str) -> Option<(u32, u32)> {
+    let c = regex::Regex::new(r"^GE-Proton(\d+)-(\d+)$").unwrap().captures(name)?;
+    Some((c[1].parse().ok()?, c[2].parse().ok()?))
 }
 
-/// Downloads GE-Proton 11-15 into Steam's compatibility tools (where Steam and Laurel find it),
+/// A GE-Proton at least as new as GE (one whose wineserver has xmem's change).
+pub fn ge_ok(name: &str) -> bool {
+    ge_version(name).is_some_and(|v| Some(v) >= ge_version(GE))
+}
+
+/// The newest GE-Proton installed that is GE or newer.
+pub fn ge() -> Option<PathBuf> {
+    crate::backend::protons()
+        .into_iter()
+        .filter_map(|p| {
+            let name = p.file_name()?.to_string_lossy().to_string();
+            ge_ok(&name).then(|| (ge_version(&name), p))
+        })
+        .max_by_key(|(v, _)| *v)
+        .map(|(_, p)| p)
+}
+
+static GE_LATEST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// GE-Proton's newest release on GitHub (with an x86_64 build), when GE or newer. Blocking (network);
+/// what it finds is kept for Status and Get GE.
+pub fn ge_check() -> Option<String> {
+    let out = Command::new("curl").args(["-fsSL", "-H", "Accept: application/vnd.github+json", "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest"]).output().ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let tag = v["tag_name"].as_str()?.to_string();
+    let has = v["assets"].as_array()?.iter().any(|a| a["name"].as_str() == Some(&format!("{tag}-x86_64.tar.gz")));
+    let tag = (has && ge_ok(&tag)).then_some(tag);
+    if tag.is_some() {
+        *GE_LATEST.lock().unwrap() = tag.clone();
+    }
+    tag
+}
+
+/// What Get GE downloads: the newest release seen on GitHub, else GE.
+pub fn ge_to_get() -> String {
+    GE_LATEST.lock().unwrap().clone().unwrap_or_else(|| GE.into())
+}
+
+/// The GE-Proton in use (the plain path's Proton, or the runtime's run.conf PROTON), when it is one.
+pub fn ge_in_use(l: &Laurel) -> Option<PathBuf> {
+    let p = if plain(l) { nv_proton(l)? } else { PathBuf::from(crate::backend::conf_value(&crate::backend::run_conf(l), "PROTON")?) };
+    ge_version(&p.file_name()?.to_string_lossy()).map(|_| p)
+}
+
+/// A newer GE-Proton than the one in use, seen on GitHub: its tag. Never applied by itself (a new
+/// Proton touches the prefix): Status offers Update.
+pub fn ge_update(l: &Laurel) -> Option<String> {
+    let latest = GE_LATEST.lock().unwrap().clone()?;
+    let cur = ge_in_use(l)?;
+    (ge_version(&latest) > ge_version(&cur.file_name()?.to_string_lossy())).then_some(latest)
+}
+
+/// Downloads a GE-Proton release into Steam's compatibility tools (where Steam and Laurel find it),
 /// checked against its published SHA-512.
-pub fn ge_command() -> Cmd {
+pub fn ge_command(tag: &str) -> Cmd {
     let dest = util::home().join(".local/share/Steam/compatibilitytools.d");
     let body = r#"set -e
 mkdir -p "$1"; cd "$1"
-echo "downloading GE-Proton 11-15 (about 600 MB)"
-curl -fL --retry 3 -# -o GE-Proton11-15-x86_64.tar.gz "$2.tar.gz"
-curl -fsSL --retry 3 -o GE-Proton11-15-x86_64.sha512sum "$2.sha512sum"
-sha512sum -c GE-Proton11-15-x86_64.sha512sum || { echo "the download is not the file expected"; exit 1; }
+echo "downloading $2 (about 600 MB)"
+curl -fL --retry 3 -# -o "$2-x86_64.tar.gz" "$3/$2/$2-x86_64.tar.gz"
+curl -fsSL --retry 3 -o "$2-x86_64.sha512sum" "$3/$2/$2-x86_64.sha512sum"
+sha512sum -c "$2-x86_64.sha512sum" || { echo "the download is not the file expected"; exit 1; }
 echo "unpacking"
-tar -xzf GE-Proton11-15-x86_64.tar.gz
-rm -f GE-Proton11-15-x86_64.tar.gz GE-Proton11-15-x86_64.sha512sum
-echo "GE-Proton 11-15 is installed""#;
-    Cmd { argv: vec!["bash".into(), "-c".into(), body.into(), "laurel".into(), dest.display().to_string(), GE_URL.into()], env: vec![], cwd: util::home() }
+tar -xzf "$2-x86_64.tar.gz"
+rm -f "$2-x86_64.tar.gz" "$2-x86_64.sha512sum"
+echo "$2 is installed""#;
+    // only a real tag reaches the shell
+    let tag = if ge_version(tag).is_some() { tag } else { GE };
+    Cmd { argv: vec!["bash".into(), "-c".into(), body.into(), "laurel".into(), dest.display().to_string(), tag.into(), GE_RELEASES.into()], env: vec![], cwd: util::home() }
+}
+
+/// After an update to a newer GE-Proton: the prefix made with the old one moves to the new one
+/// (its folder renamed where Laurel named it after the Proton, its record changed) instead of a new
+/// prefix being made. Proton and Wine upgrade a prefix in place on its next start. The old GE-Proton
+/// stays installed (Steam games may use it). Returns the prefix to fill again with the runtime's DLLs
+/// (xmem's path: the new Wine's first start must not leave Wine's own d3d12 there).
+pub fn move_to_ge(l: &mut Laurel, old: &Path, new: &Path) -> Option<PathBuf> {
+    let (old_name, new_name) = (old.file_name()?.to_string_lossy().to_string(), new.file_name()?.to_string_lossy().to_string());
+    let mut moved: Vec<(PathBuf, PathBuf)> = vec![];
+    // the old prefix becomes the new version's: one Laurel already made under that name (a try of the
+    // new GE before) is replaced, so no second prefix is left; only folders under prefixes/ are touched
+    let dir = prefixes_dir(l);
+    let mut rename = |from: PathBuf, to: PathBuf| {
+        if !from.is_dir() || !from.starts_with(&dir) || !to.starts_with(&dir) {
+            return;
+        }
+        if to.exists() && std::fs::remove_dir_all(&to).is_err() {
+            return;
+        }
+        if std::fs::rename(&from, &to).is_ok() {
+            moved.push((from, to));
+        }
+    };
+    let refill;
+    if plain(l) {
+        // the default prefix is named after its Proton: prefixes/proton-<name>/pfx
+        if l.cfg.nv_prefix.is_empty() {
+            rename(prefixes_dir(l).join(format!("proton-{}", slug(&old_name))), prefixes_dir(l).join(format!("proton-{}", slug(&new_name))));
+        }
+        if !l.cfg.nv_proton.is_empty() {
+            l.cfg.nv_proton = new.display().to_string();
+        }
+        refill = None;
+    } else {
+        // one made by Laurel for that Wine: prefixes/xmem-<name>
+        let from = prefixes_dir(l).join(format!("xmem-{}", slug(&old_name)));
+        if Path::new(&l.cfg.prefix) == from {
+            let to = prefixes_dir(l).join(format!("xmem-{}", slug(&new_name)));
+            rename(from, to.clone());
+            if to.is_dir() {
+                l.cfg.prefix = to.display().to_string();
+            }
+        }
+        crate::backend::set_conf(l, "PROTON", Some(&new.display().to_string()));
+        refill = Some(prefix(l));
+    }
+    // the record of which Wine made which prefix follows: moved paths, and the old Proton's name
+    let fix = |p: &str| moved.iter().find_map(|(f, t)| Path::new(p).strip_prefix(f).ok().map(|rest| t.join(rest).display().to_string())).unwrap_or_else(|| p.to_string());
+    let old_map = std::mem::take(&mut l.cfg.prefix_wine);
+    for (p, w) in old_map {
+        l.cfg.prefix_wine.insert(fix(&p), if w == old_name { new_name.clone() } else { w });
+    }
+    for b in l.cfg.builds.iter_mut().filter(|b| !b.prefix.is_empty()) {
+        b.prefix = fix(&b.prefix);
+    }
+    if !l.cfg.nv_prefix.is_empty() {
+        l.cfg.nv_prefix = fix(&l.cfg.nv_prefix);
+    }
+    refill
 }
 
 /// The Proton for the plain path: the one chosen, else GE-Proton 11-15, else Proton Experimental (proton-cachyos crashed inside
@@ -1180,14 +1298,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// On AMD a build named like the NVIDIA fork does not fit: the screen shows the first that does.
+    /// GE-Proton versions: 11-15 and newer have xmem's wineserver change; other names are not GE.
     #[test]
-    fn a_build_for_the_other_card_is_not_shown() {
+    fn ge_versions() {
+        assert_eq!(ge_version("GE-Proton11-15"), Some((11, 15)));
+        assert!(ge_ok("GE-Proton11-15") && ge_ok("GE-Proton11-16") && ge_ok("GE-Proton12-1"));
+        assert!(!ge_ok("GE-Proton11-9") && !ge_ok("GE-Proton10-30") && !ge_ok("Proton - Experimental") && !ge_ok("GE-Proton11-15-rc"));
+        // a tag that is not GE's never reaches the download script
+        assert!(ge_command("x; rm -rf ~").argv.contains(&GE.to_string()));
+    }
+
+    /// Updating GE on the Proton path: the prefix named after the old one becomes the new one's,
+    /// replacing a leftover of the new one, and the record of which Wine made it follows.
+    #[test]
+    fn ge_update_moves_the_prefix() {
+        let home = std::env::temp_dir().join(format!("laurel-ge-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let (old_dir, new_dir) = (home.join("prefixes/proton-ge-proton11-15"), home.join("prefixes/proton-ge-proton11-16"));
+        std::fs::create_dir_all(old_dir.join("pfx")).unwrap();
+        std::fs::write(old_dir.join("pfx/system.reg"), "old").unwrap();
+        std::fs::create_dir_all(new_dir.join("pfx")).unwrap();
+        std::fs::write(new_dir.join("pfx/leftover"), "x").unwrap();
+        let mut l = Laurel { home: home.clone(), cfg: Default::default() };
+        l.cfg.gpu = "nvidia".into();
+        l.cfg.nv_proton = "/c/GE-Proton11-15".into();
+        l.cfg.prefix_wine.insert(old_dir.join("pfx").display().to_string(), "GE-Proton11-15".into());
+        let refill = move_to_ge(&mut l, Path::new("/c/GE-Proton11-15"), Path::new("/c/GE-Proton11-16"));
+        assert!(refill.is_none() && !old_dir.exists());
+        assert_eq!(std::fs::read_to_string(new_dir.join("pfx/system.reg")).unwrap(), "old");
+        assert!(!new_dir.join("pfx/leftover").exists());
+        assert_eq!(l.cfg.nv_proton, "/c/GE-Proton11-16");
+        assert_eq!(l.cfg.prefix_wine.get(&new_dir.join("pfx").display().to_string()).map(String::as_str), Some("GE-Proton11-16"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Every build is shown on either card, whatever its name; only xmem's own is hidden on NVIDIA.
+    #[test]
+    fn only_xmem_is_hidden_and_only_on_nvidia() {
         let mut l = Laurel { home: PathBuf::from("/nonexistent"), cfg: Default::default() };
-        l.cfg.gpu = "amd".into();
-        let nv = Build { id: "nv".into(), kind: "repo".into(), source: "/x/VIctory-NVIDIA".into(), ..Default::default() };
+        let x = Build { id: "xmem".into(), kind: "xmem".into(), ..Default::default() };
+        let nv = Build { id: "nv".into(), kind: "repo".into(), source: "/home/nvidia/VIctory-NVIDIA".into(), ..Default::default() };
         let amd = Build { id: "amd".into(), kind: "repo".into(), source: "/x/victory-amd".into(), ..Default::default() };
-        assert!(!fits(&l, &nv) && fits(&l, &amd));
+        l.cfg.gpu = "amd".into();
+        assert!(fits(&l, &x) && fits(&l, &nv) && fits(&l, &amd));
+        l.cfg.gpu = "nvidia".into();
+        assert!(!fits(&l, &x) && fits(&l, &nv) && fits(&l, &amd));
     }
 
     /// The mod menu's helper: a valid script on both paths, entering the game's namespace on xmem's.
@@ -1301,6 +1456,10 @@ mod tests {
     /// = a folder on such a drive) the prefixes stay, linked. Either way the old path is a link.
     #[test]
     fn moving_the_folder() {
+        if Command::new("sh").args(["-c", "command -v rsync"]).output().map(|o| !o.status.success()).unwrap_or(true) {
+            eprintln!("skipped: no rsync here (the move says so and stops)");
+            return;
+        }
         let base = std::env::temp_dir().join(format!("laurel-move-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let make = |home: &Path| {

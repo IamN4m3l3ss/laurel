@@ -25,7 +25,7 @@ pub fn title(mode: &str) -> &'static str {
     match mode {
         "setup" => "Setting up the runtime",
         "xwin" => "Installing cargo-xwin",
-        "ge" => "Getting GE-Proton 11-15",
+        "ge" => "Getting GE-Proton",
         "branch" => "Switching branch",
         "pr" => "Fetching the PR",
         "move" => "Moving Laurel's folder",

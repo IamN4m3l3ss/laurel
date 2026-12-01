@@ -269,7 +269,8 @@ impl Laurel {
         id
     }
 
-    /// Repos in repos/ (a repo, or a folder of them) that are not builds yet. Returns what was added.
+    /// Repos in repos/ (a repo, or a folder of them) that are not builds yet. Returns the ids added
+    /// (not names: two forks can both be called VIctory).
     pub fn discover(&mut self) -> Vec<String> {
         let mut found: Vec<PathBuf> = vec![];
         let Ok(rd) = std::fs::read_dir(self.home.join("repos")) else { return vec![] };
@@ -299,8 +300,8 @@ impl Laurel {
             }
             let name = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let id = self.unique_id(&name);
-            self.cfg.builds.push(Build { id, name: name.clone(), kind: "repo".into(), source: d.display().to_string(), ..Default::default() });
-            added.push(name);
+            self.cfg.builds.push(Build { id: id.clone(), name, kind: "repo".into(), source: d.display().to_string(), ..Default::default() });
+            added.push(id);
         }
         if self.cfg.current.is_empty() {
             if let Some(b) = self.cfg.builds.first() {
@@ -331,9 +332,6 @@ pub fn has_diag(src: &Path) -> bool {
     read(src.join("Cargo.toml")).contains("[profile.diag]")
 }
 
-pub fn is_nvidia(src: &Path) -> bool {
-    bin_name(src).to_lowercase().contains("nvidia") || src.to_string_lossy().to_lowercase().contains("nvidia")
-}
 
 /// (display name, executable, title id) from a dump's MicrosoftGame.Config.
 pub fn game_info(game: &Path) -> (String, String, String) {

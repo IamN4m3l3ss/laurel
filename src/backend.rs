@@ -334,21 +334,34 @@ pub fn dll_name() -> String {
     lossless_dll().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_else(|| "Lossless.dll".into())
 }
 
+/// lsfg-vk's Vulkan layer: a package's (/usr/lib, lib64, Debian's and Ubuntu's x86_64-linux-gnu) or
+/// the release tarball's, which its install guide unpacks into ~/.local.
+pub fn lsfg_layer() -> Option<PathBuf> {
+    let h = util::home();
+    let dirs = [PathBuf::from("/usr/lib"), PathBuf::from("/usr/lib64"), PathBuf::from("/usr/lib/x86_64-linux-gnu"), PathBuf::from("/usr/local/lib"), h.join(".local/lib"), h.join(".local/lib64")];
+    dirs.iter().map(|d| d.join("liblsfg-vk-layer.so")).find(|p| p.is_file())
+}
+
+/// lsfg-vk-cli on PATH, or in ~/.local/bin (the tarball's; often not on an AppImage's PATH).
+pub fn lsfg_cli() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
+    path.into_iter().chain([util::home().join(".local/bin")]).map(|d| d.join("lsfg-vk-cli")).find(|p| p.is_file())
+}
+
 fn lsfg_key() -> Option<String> {
     let dll = lossless_dll()?;
-    let layer = PathBuf::from("/usr/lib/liblsfg-vk-layer.so");
+    let layer = lsfg_layer()?;
     // the same form as the earlier (Python) Laurel's, so its check still counts
     Some(format!("{}:{}:{}:{}", std::fs::metadata(&dll).ok()?.len(), util::mtime(&dll) as u64, std::fs::metadata(&layer).ok()?.len(), util::mtime(&layer) as u64))
 }
 
 /// (usable, why not)
 pub fn lsfg_status(l: &Laurel) -> (bool, String) {
-    if !Path::new("/usr/lib/liblsfg-vk-layer.so").exists() {
+    if lsfg_layer().is_none() {
         return (false, "lsfg-vk is not installed".into());
     }
     // the check runs lsfg-vk-cli (lsfg-vk 2.0): without it every check failed as if the DLL were at fault
-    let cli = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("lsfg-vk-cli").is_file()));
-    if !cli {
+    if lsfg_cli().is_none() {
         return (false, "lsfg-vk-cli is missing (lsfg-vk 2.0 or newer)".into());
     }
     if lossless_dll().is_none() {
@@ -500,7 +513,7 @@ XWIN_ACCEPT_LICENSE=true ./setup.sh"#,
             Some(Cmd { argv: script(r#"PROTON="$1" ./setup.sh fsr4 && env -u PROTON ./setup.sh prefix"#, vec![proton]), env: vec![], cwd: x })
         }
         "lsfg" => Some(Cmd {
-            argv: vec![s("lsfg-vk-cli"), s("benchmark"), s("-d"), lossless_dll()?.display().to_string(), s("-w"), s("1280"), s("-h"), s("720"), s("-m"), s("2")],
+            argv: vec![lsfg_cli()?.display().to_string(), s("benchmark"), s("-d"), lossless_dll()?.display().to_string(), s("-w"), s("1280"), s("-h"), s("720"), s("-m"), s("2")],
             env: vec![],
             cwd: util::home(),
         }),
@@ -953,7 +966,9 @@ pub fn checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
         out.push(row(if action == "Set up" { "wine" } else { "ge" }, ok, "Wine", detail, action));
     } else {
         let proton = conf_value(&conf, "PROTON").and_then(|p| Path::new(&p).file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_else(|| "auto".into());
-        if proton.starts_with(runtime::GE) {
+        if let Some(tag) = runtime::ge_update(l) {
+            out.push(row("geupdate", true, "Wine", format!("Proton: {proton} · {tag} is out: Update moves your prefix to it"), "Update"));
+        } else if runtime::ge_ok(&proton) {
             out.push(row("wine", true, "Wine", format!("Proton: {proton} (its wineserver has xmem's change)"), ""));
         } else {
             let action = if runtime::ge().is_some() { "Use GE" } else { "Get GE" };
@@ -976,11 +991,8 @@ fn game_and_build(l: &Laurel, b: &Build, out: &mut Vec<CheckRow>) {
     out.push(row("game", gok, "Game", if gok { util::tilde(&game) } else { "choose your dump".into() }, if gok { "" } else { "Choose" }));
     let exe = l.exe(b);
     let have = exe.exists();
-    let other = !runtime::fits(l, b);
     let detail = if have {
         format!("built {}", chrono::DateTime::from_timestamp(util::mtime(&exe) as i64, 0).map(|d| d.with_timezone(&chrono::Local).format("%d %b %H:%M").to_string()).unwrap_or_default())
-    } else if other {
-        format!("{} build: not built automatically", if runtime::nvidia(l) { "an AMD" } else { "an NVIDIA" })
     } else {
         "not built yet".into()
     };
@@ -1022,7 +1034,8 @@ fn nv_checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
     let via = if umu { "umu-run" } else { "proton run (umu-launcher is the usual way)" };
     match runtime::nv_proton(l) {
         Some(p) if runtime::nvidia(l) && runtime::cachyos(&p) => out.push(row("ge", false, "Proton", format!("{}: crashed in NVIDIA's shader compiler before; GE-Proton 11-15 is the default", p.file_name().unwrap_or_default().to_string_lossy()), if runtime::ge().is_some() { "Use GE" } else { "Get GE" })),
-        Some(p) if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(runtime::GE)) => out.push(row("proton", true, "Proton", format!("{} · {via}", p.file_name().unwrap_or_default().to_string_lossy()), "")),
+        Some(p) if runtime::ge_update(l).is_some() => out.push(row("geupdate", true, "Proton", format!("{} · {} is out: Update moves your prefix to it", p.file_name().unwrap_or_default().to_string_lossy(), runtime::ge_update(l).unwrap_or_default()), "Update")),
+        Some(p) if p.file_name().is_some_and(|n| runtime::ge_ok(&n.to_string_lossy())) => out.push(row("proton", true, "Proton", format!("{} · {via}", p.file_name().unwrap_or_default().to_string_lossy()), "")),
         Some(p) => out.push(row("ge", true, "Proton", format!("{} · {via} · GE-Proton 11-15 is recommended", p.file_name().unwrap_or_default().to_string_lossy()), if runtime::ge().is_some() { "Use GE" } else { "Get GE" })),
         None => out.push(row("ge", false, "Proton", "none installed: Get GE downloads GE-Proton 11-15".into(), "Get GE")),
     }

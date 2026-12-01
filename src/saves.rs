@@ -181,7 +181,13 @@ pub fn backup(root: &Path, title: &str, folder: &Path, reason: &str) -> std::io:
         return Ok(None);
     }
     std::fs::create_dir_all(folder)?;
-    let out = folder.join(format!("{}-{reason}.zip", util::stamp()));
+    let base = format!("{}-{reason}", util::stamp());
+    let mut out = folder.join(format!("{base}.zip"));
+    let mut n = 2;
+    while out.exists() {
+        out = folder.join(format!("{base}-{n}.zip"));
+        n += 1;
+    }
     let mut z = zip::ZipWriter::new(std::fs::File::create(&out)?);
     let opts = zip::write::SimpleFileOptions::default();
     z.start_file("LAUREL-SAVES", opts).map_err(std::io::Error::other)?;
@@ -202,6 +208,12 @@ pub fn backups(folder: &Path) -> Vec<PathBuf> {
 
 /// Replaces the destination's saves (and the game's settings) with the source's, after a backup.
 pub fn import_set(src: &Path, dst: &Path, title: &str, settings: bool, backup_folder: &Path) -> std::io::Result<Option<PathBuf>> {
+    // the saves in use as the source: deleting the destination's first would delete the source
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let (rs, rd) = (real(&src.join(title)), real(&dst.join(title)));
+    if rs.starts_with(&rd) || rd.starts_with(&rs) {
+        return Err(std::io::Error::other("those are the saves in use already"));
+    }
     let made = backup(dst, title, backup_folder, "before-import")?;
     let (s, d) = (src.join(title), dst.join(title));
     if s.join("saves").is_dir() {
