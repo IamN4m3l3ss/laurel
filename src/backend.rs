@@ -206,11 +206,18 @@ pub fn check_update(xmem: &Path) -> Option<(usize, Vec<String>)> {
 }
 
 // ----------------------------------------------------------------------------- frame gen
+/// The DLL lsfg-vk reads its shaders from. lsfg-vk 2.0 needs lsfg-vk.dll, which Steam puts next to
+/// Lossless.dll on Lossless Scaling's "lsfg-vk" beta branch; with only Lossless.dll it fails with
+/// "Unable to find base shader 'mipmaps' in DLL". So lsfg-vk.dll first, Lossless.dll for lsfg-vk 1.x.
 pub fn lossless_dll() -> Option<PathBuf> {
     let h = util::home();
-    [h.join(".local/share/Steam/steamapps/common/Lossless Scaling/Lossless.dll"), h.join(".steam/steam/steamapps/common/Lossless Scaling/Lossless.dll")]
-        .into_iter()
-        .find(|p| p.exists())
+    let dirs = [h.join(".local/share/Steam/steamapps/common/Lossless Scaling"), h.join(".steam/steam/steamapps/common/Lossless Scaling")];
+    ["lsfg-vk.dll", "Lossless.dll"].iter().flat_map(|name| dirs.iter().map(move |d| d.join(name))).find(|p| p.exists())
+}
+
+/// The DLL's file name, for messages.
+pub fn dll_name() -> String {
+    lossless_dll().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_else(|| "Lossless.dll".into())
 }
 
 fn lsfg_key() -> Option<String> {
@@ -235,7 +242,7 @@ pub fn lsfg_status(l: &Laurel) -> (bool, String) {
     }
     let st: Value = serde_json::from_str(&read(l.home.join("lsfg-check.json"))).unwrap_or(json!({}));
     if st["key"].as_str().map(String::from) != lsfg_key() {
-        return (false, "not checked with this lsfg-vk and Lossless.dll".into());
+        return (false, format!("not checked with this lsfg-vk and {}", dll_name()));
     }
     (st["ok"].as_bool().unwrap_or(false), st["message"].as_str().unwrap_or("").into())
 }

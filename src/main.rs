@@ -665,15 +665,21 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
     if mode == "lsfg" {
         let ran_long = st.job_started.is_some_and(|t| t.elapsed() > Duration::from_secs(8)) && *job.cancelled.lock().unwrap();
         let err = st.job_last.iter().rev().find(|l| l.trim_start().starts_with('-') && !l.contains("Unknown key")).map(|l| l.trim_start_matches([' ', '-']).to_string());
+        let dll = backend::dll_name();
         if ran_long || (ok && err.is_none()) {
-            backend::lsfg_record(&st.l, true, "lsfg-vk works with your Lossless.dll");
+            backend::lsfg_record(&st.l, true, &format!("lsfg-vk works with your {dll}"));
             ok = true;
             message = "lsfg-vk works".into();
         } else {
-            let why = err.unwrap_or_else(|| "it failed".into());
-            backend::lsfg_record(&st.l, false, &format!("lsfg-vk cannot use your Lossless.dll: {why}"));
+            // lsfg-vk 2.0 given the plain Lossless.dll: it needs Steam's lsfg-vk branch (lsfg-vk.dll)
+            let why = match err {
+                Some(e) if e.contains("base shader") && dll == "Lossless.dll" => "switch Lossless Scaling to the lsfg-vk beta branch in Steam".to_string(),
+                Some(e) => e,
+                None => "it failed".into(),
+            };
+            backend::lsfg_record(&st.l, false, &format!("lsfg-vk cannot use your {dll}: {why}"));
             ok = false;
-            message = format!("lsfg-vk cannot use your Lossless.dll: {why}");
+            message = format!("lsfg-vk cannot use your {dll}: {why}");
         }
     }
     if ok {
