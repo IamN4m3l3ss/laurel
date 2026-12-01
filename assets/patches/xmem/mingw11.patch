@@ -1,0 +1,20 @@
+--- a/setup.sh
++++ b/setup.sh
+@@ -122,9 +122,16 @@
+ step_vkd3d() {
+   source_of vkd3d "${VKD3D[@]}"
+   local b=$deps/vkd3d/build
++  # MinGW-w64 before 12 (Ubuntu 24.04, Mint 22) has no PATHCCH_NONE, which is 0: defined then
++  local extra=()
++  if ! printf '#include <windows.h>\n#include <pathcch.h>\nint x = PATHCCH_NONE;\n' | x86_64-w64-mingw32-gcc -x c -c - -o /dev/null 2>/dev/null; then
++    echo "MinGW-w64 headers without PATHCCH_NONE: defined for vkd3d"
++    extra=(-Dc_args=-DPATHCCH_NONE=0)
++    if [ -f "$b/build.ninja" ]; then logged vkd3d meson configure "$b" "${extra[@]}"; fi
++  fi
+   if [ ! -f "$b/build.ninja" ]; then
+     logged vkd3d meson setup "$b" "$deps/vkd3d" --cross-file "$deps/vkd3d/build-win64.txt" --buildtype release \
+-      -Denable_tests=false -Denable_extras=false
++      -Denable_tests=false -Denable_extras=false "${extra[@]}"
+   fi
+   echo "building vkd3d"
+   logged vkd3d meson compile -C "$b"

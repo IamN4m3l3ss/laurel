@@ -100,8 +100,11 @@ pub fn missing(l: &crate::model::Laurel, b: &crate::model::Build) -> (Vec<String
             // what the runtime's own setup.sh checks for (exact for any version or fork of it)
             need.extend(setup_tools(&runtime::root(l, b)));
             need.push("meson".into());
-            // there but too old for vkd3d-proton: counted as missing (an upgrade installs it)
-            if mingw_headers_ok() == Some(false) {
+            // there but too old for vkd3d-proton: counted as missing (an upgrade installs it),
+            // unless the runtime's setup works around it (Laurel's mingw11 patch defines the one
+            // constant they lack)
+            let works_around = crate::util::read(runtime::root(l, b).join("setup.sh")).contains("PATHCCH_NONE");
+            if mingw_headers_ok() == Some(false) && !works_around {
                 need.push("mingw-w64-headers".into());
             }
             if crate::backend::run_conf(l).lines().any(|x| x.trim() == "USE_SYSTEM_WINE=1") || crate::backend::conf_value(&crate::backend::run_conf(l), "PROTON").is_none() {
@@ -206,7 +209,7 @@ pub fn explain(lines: &[String]) -> Option<String> {
             Some((cmd, f)) => format!("Upgrade them (`{cmd} {}`, from a newer release if yours has no newer one)", package("mingw-w64-headers", f).unwrap_or("mingw-w64-headers")),
             None => "Upgrade them".to_string(),
         };
-        return Some(format!("Your MinGW-w64 headers are too old for vkd3d-proton (they lack PATHCCH_NONE). {how}, then Set up again. Or run builds without xmem: Settings → Runtime → Windows builds run on: Proton only."));
+        return Some(format!("Your MinGW-w64 headers are older than 12 (Ubuntu 24.04 and Mint 22 ship 11) and lack PATHCCH_NONE, which vkd3d-proton uses. Laurel's mingw11 patch for xmem works around it: check it is on (Settings → Runtime → Patches), then Set up again. Or: {how}; or run builds without xmem (Settings → Runtime → Windows builds run on: Proton only)."));
     }
     // a runtime's setup.sh: "install first: clang-cl flex bison"
     if let Some(list) = find(r"install first: ([^\n]+)") {
@@ -293,7 +296,7 @@ mod tests {
         assert!(explain(&mem).unwrap().contains("5000 MiB"));
         assert_eq!(explain(&lines("something else went wrong")), None);
         let old = explain(&lines("../libs/vkd3d-common/platform.c:302:76: error: ‘PATHCCH_NONE’ undeclared (first use in this function)")).unwrap();
-        assert!(old.starts_with("Your MinGW-w64 headers are too old"), "{old}");
+        assert!(old.starts_with("Your MinGW-w64 headers are older than 12"), "{old}");
         assert_eq!(mingw_headers_ok().is_some(), has("x86_64-w64-mingw32-gcc"));
         let first = explain(&lines("install first: clang-cl flex bison")).unwrap();
         assert!(first.contains("clang-cl, flex, bison"), "{first}");
