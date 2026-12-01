@@ -22,6 +22,8 @@ pub const SHARED_CACHE: &str = "shared";
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Build {
+    /// The prefix a build with its own runtime runs in, when not its runtime's own (empty).
+    pub prefix: String,
     /// What it runs on: "" (decided from what the build brings), "xmem", "own" (its own run.sh and
     /// patches) or "proton" (a plain Proton, no xmem).
     pub runtime: String,
@@ -50,6 +52,7 @@ impl Default for Build {
     fn default() -> Self {
         Build {
             id: String::new(),
+            prefix: String::new(),
             runtime: String::new(),
             name: String::new(),
             kind: "repo".into(),

@@ -175,6 +175,10 @@ pub fn stock_vkd3d() -> Option<PathBuf> {
 /// settings). A build with its own runtime gets none: its own parts and prefix are the point.
 pub fn xmem_part_pairs(l: &Laurel, b: &Build) -> Vec<String> {
     let mut p = vec![];
+    // a build with its own runtime: only the prefix chosen for it (its parts are its own)
+    if kind(l, b) == Kind::Own && !b.prefix.is_empty() {
+        p.push(format!("WINEPREFIX={}", b.prefix));
+    }
     if kind(l, b) != Kind::Xmem {
         return p;
     }
@@ -281,6 +285,7 @@ pub fn prefix_for(l: &Laurel, b: &Build) -> PathBuf {
     match kind(l, b) {
         Kind::Plain if !l.cfg.nv_prefix.is_empty() => PathBuf::from(&l.cfg.nv_prefix),
         Kind::Plain => plain_default(l),
+        Kind::Own if !b.prefix.is_empty() => PathBuf::from(&b.prefix),
         Kind::Own => l.source(b).join("local/prefix"),
         Kind::Xmem if l.cfg.xmem_off.iter().any(|x| x == "vkd3d") => stock_prefix(l),
         Kind::Xmem if !l.cfg.prefix.is_empty() => PathBuf::from(&l.cfg.prefix),
@@ -296,7 +301,11 @@ pub fn list(l: &Laurel) -> Vec<(String, PathBuf)> {
     if plain(l) {
         cands.push(("Laurel's Proton prefix".into(), plain_default(l)));
     } else if kind_cur(l) == Kind::Own {
-        cands.push(("this build's own".into(), prefix(l)));
+        if let Some(b) = l.current() {
+            cands.push(("this build's own".into(), l.source(b).join("local/prefix")));
+        }
+        // xmem's too (made with its DLLs; the same vkd3d-proton where the patches match)
+        cands.push(("xmem's own".into(), l.xmem().join("local/prefix")));
     } else {
         cands.push(("xmem's own".into(), l.xmem().join("local/prefix")));
     }
@@ -1089,6 +1098,16 @@ mod tests {
         // an own runtime gets none of xmem's part settings or prefix
         l.cfg.xmem_off = vec!["radv".into(), "vkd3d".into()];
         assert!(xmem_part_pairs(&l, &b("own", "")).is_empty());
+        // unless a prefix was chosen for it: then that one, passed to its run.sh
+        let mut chosen = b("own", "");
+        chosen.prefix = dir.join("prefixes/other").display().to_string();
+        assert_eq!(prefix_for(&l, &chosen), dir.join("prefixes/other"));
+        assert_eq!(xmem_part_pairs(&l, &chosen), vec![format!("WINEPREFIX={}", chosen.prefix)]);
+        // its list offers its own and xmem's
+        l.cfg.builds = vec![b("own", "")];
+        l.cfg.current = "own".into();
+        let listed: Vec<PathBuf> = list(&l).into_iter().map(|(_, p)| p).collect();
+        assert!(listed.contains(&dir.join("own/local/prefix")) && listed.contains(&dir.join("xmem/local/prefix")), "{listed:?}");
         // only Laurel's own prefixes, not in use, can be deleted (a Proton one with its compat folder)
         assert_eq!(deletable(&l, &dir.join("prefixes/proton-ge/pfx")), Some(dir.join("prefixes/proton-ge")));
         assert_eq!(deletable(&l, &dir.join("xmem/local/prefix")), None);

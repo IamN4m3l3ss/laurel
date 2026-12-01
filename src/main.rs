@@ -1265,9 +1265,19 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
                 let wine = runtime::wine_label(&st.l);
                 st.l.cfg.prefix_wine.insert(id.clone(), wine);
                 st.prefix_sizes.clear();
-                // a prefix made here becomes the one builds run in (xmem's own is the default: no setting)
-                // (the stock vkd3d-proton prefix is not chosen: it is used while xmem's vkd3d-proton is off)
-                if Path::new(&id) != runtime::stock_prefix(&st.l) {
+                // made for a build with its own runtime: that build's
+                if runtime::kind_cur(&st.l) == runtime::Kind::Own && Path::new(&id) != runtime::stock_prefix(&st.l) {
+                    if let Some(b) = st.build() {
+                        let own = st.l.source(&b).join("local/prefix");
+                        if let Some(x) = st.l.cfg.builds.iter_mut().find(|x| x.id == b.id) {
+                            x.prefix = if Path::new(&id) == own { String::new() } else { id.clone() };
+                        }
+                        st.l.save();
+                    }
+                } else if Path::new(&id) != runtime::stock_prefix(&st.l) {
+                    // a prefix made here becomes the one builds run in (xmem's own is the default: no
+                    // setting; the stock vkd3d-proton prefix is not chosen: it is used while xmem's
+                    // vkd3d-proton is off)
                     st.l.cfg.prefix = if Path::new(&id) == st.l.xmem().join("local/prefix") { String::new() } else { id.clone() };
                     st.l.save();
                 }
@@ -1932,6 +1942,14 @@ fn wire(app: &App, s: &S) {
                 if let Some((_, p)) = runtime::list(&st.l).get(i as usize).cloned() {
                     if runtime::plain(&st.l) {
                         st.l.cfg.nv_prefix = p.display().to_string();
+                    } else if runtime::kind_cur(&st.l) == runtime::Kind::Own {
+                        // the build's own choice (its runtime's own prefix: none)
+                        if let Some(b) = st.build() {
+                            let own = st.l.source(&b).join("local/prefix");
+                            if let Some(x) = st.l.cfg.builds.iter_mut().find(|x| x.id == b.id) {
+                                x.prefix = if p == own { String::new() } else { p.display().to_string() };
+                            }
+                        }
                     } else {
                         st.l.cfg.prefix = if p == st.l.xmem().join("local/prefix") { String::new() } else { p.display().to_string() };
                     }
