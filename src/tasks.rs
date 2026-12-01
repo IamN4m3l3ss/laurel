@@ -28,6 +28,7 @@ pub fn title(mode: &str) -> &'static str {
         "ge" => "Getting GE-Proton 11-15",
         "branch" => "Switching branch",
         "controller" => "Setting up controllers",
+        "ffx" => "Getting AMD's frame generation",
         "splitcache" => "Giving every build its own cache",
         "prefix" => "Making the prefix",
         "dxc" => "Getting the shader compiler",

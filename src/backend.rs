@@ -364,6 +364,11 @@ pub fn vars(b: &Build) -> Vec<(String, String)> {
     v
 }
 
+#[cfg(test)]
+pub fn pairs_for_test(l: &Laurel, b: &Build) -> Vec<String> {
+    pairs(l, b)
+}
+
 fn pairs(l: &Laurel, b: &Build) -> Vec<String> {
     // first, so a VICTORY_CACHE_DIR among the build's own values still wins
     let mut p = vec![format!("VICTORY_CACHE_DIR={}", win(l.cache(b)))];
@@ -371,6 +376,10 @@ fn pairs(l: &Laurel, b: &Build) -> Vec<String> {
     // the prefix chosen and xmem's parts turned off (run.sh exports these after its own settings)
     p.extend(runtime::xmem_part_pairs(l, b));
     p.extend(vars(b).into_iter().map(|(k, v)| format!("{k}={v}")));
+    // FSR frame generation: AMD's FidelityFX folder with its frame generation (the upscaler too)
+    if runtime::fsr_fg_on(b) {
+        p.push(format!("VICTORY_FIDELITYFX_DIR={}", win(runtime::ffx_dir(l))));
+    }
     p.push(format!("VICTORY_DATA_DIR={}", win(l.saves(b))));
     p
 }
@@ -502,16 +511,16 @@ fn mangohud_conf(l: &Laurel, b: &Build) -> PathBuf {
     let _ = std::fs::create_dir_all(&dir);
     let conf = dir.join("mangohud.conf");
     // frame generation (its multiplier, when lsfg-vk can run) and the upscaling chosen
-    let fg = if b.fg > 1 && lsfg_status(l).0 { b.fg } else { 0 };
+    let fg = if runtime::fsr_fg_on(b) { 2 } else if b.fg > 1 && lsfg_status(l).0 { b.fg } else { 0 };
     let fsr = b.values.get("VICTORY_FSR_4K").map(String::as_str);
     let upscaling = crate::options::FSR.iter().find(|(_, v)| *v == fsr).map(|(label, _)| *label).unwrap_or("Off");
-    let _ = std::fs::write(&conf, hud_config(&b.hud_level, &l.home.join("hud-stats.sh"), &l.logs(b), fg, upscaling));
+    let _ = std::fs::write(&conf, hud_config(&b.hud_level, &l.home.join("hud-stats.sh"), &l.logs(b), fg, runtime::fsr_fg_on(b), upscaling));
     conf
 }
 
 /// MangoHud's config for a level of detail. Of the game's own numbers only draws and dropped draws
 /// are shown (Detailed and Full), as two short rows: longer ones did not fit its columns.
-pub fn hud_config(level: &str, stats: &Path, logs: &Path, fg: u32, upscaling: &str) -> String {
+pub fn hud_config(level: &str, stats: &Path, logs: &Path, fg: u32, fsr: bool, upscaling: &str) -> String {
     let common = "legacy_layout=false\nposition=top-left\nround_corners=8\ntoggle_hud=Shift_R+F12\nfps_sampling_period=500\n";
     let standard = "fps\nframetime\nframe_timing\ngpu_stats\ncpu_stats\nvram\nram\n";
     let detailed = "gpu_temp\ngpu_core_clock\ngpu_power\ncpu_temp\ncpu_mhz\nswap\nprocmem\n";
@@ -523,7 +532,7 @@ pub fn hud_config(level: &str, stats: &Path, logs: &Path, fg: u32, upscaling: &s
     };
     // on every level: frame generation's output and multiplier ("off" without it), the upscaling
     let fg_row = if fg > 1 && stats.exists() {
-        format!("custom_text=FG\nexec={} fg {} {fg}\n", stats.display(), logs.display())
+        format!("custom_text={}\nexec={} fg {} {fg}\n", if fsr { "FG (FSR)" } else { "FG" }, stats.display(), logs.display())
     } else {
         "custom_text=FG\nexec=echo off\n".to_string()
     };
@@ -941,10 +950,10 @@ mod hud_tests {
     fn hud_levels() {
         let (stats, logs) = (Path::new("/bin/sh"), Path::new("/x/logs"));
         for level in ["minimal", "standard", "detailed", "full"] {
-            let off = hud_config(level, stats, logs, 0, "Off");
+            let off = hud_config(level, stats, logs, 0, false, "Off");
             assert!(off.contains("custom_text=FG\nexec=echo off\n"), "{level}");
             assert!(off.contains("custom_text=Upscaling\nexec=echo Off\n"), "{level}");
-            let on = hud_config(level, stats, logs, 3, "FSR 4 Quality");
+            let on = hud_config(level, stats, logs, 3, false, "FSR 4 Quality");
             assert!(on.contains("exec=/bin/sh fg /x/logs 3\n"), "{level}");
             assert!(on.contains("exec=echo FSR 4 Quality\n"), "{level}");
             assert_eq!(on.contains("custom_text=Draws"), level == "detailed" || level == "full", "{level}");

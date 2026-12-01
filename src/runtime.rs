@@ -428,6 +428,57 @@ echo "controllers: DisableHidraw=$4""#;
     Cmd { argv: vec!["bash".into(), "-c".into(), body.into(), "laurel".into(), rt(l).display().to_string(), pre, key.into(), value.into()], env: vec![], cwd: l.home.clone() }
 }
 
+// ---------------------------------------------------------------------- FSR frame generation
+/// The switch a build turns on AMD's frame generation with (FidelityFX's, in the game, given the
+/// game's depth and motion), when its code has one. Not on the NVIDIA fork: there it runs only
+/// beside DLSS's upscaling, which Laurel starts it without.
+pub fn fsr_fg_switch(l: &Laurel, b: &Build, catalog: &std::collections::BTreeMap<String, model::Switch>) -> Option<&'static str> {
+    if has_play(&l.source(b)) {
+        return None;
+    }
+    ["VICTORY_FSR_FRAMEGEN", "VICTORY_FIDELITYFX_FRAMEGEN"].into_iter().find(|s| catalog.contains_key(*s))
+}
+
+/// Whether FSR frame generation is chosen for the build (its switch set).
+pub fn fsr_fg_on(b: &Build) -> bool {
+    ["VICTORY_FSR_FRAMEGEN", "VICTORY_FIDELITYFX_FRAMEGEN"].iter().any(|s| b.values.get(*s).is_some_and(|v| v == "1"))
+}
+
+/// AMD's FidelityFX DLLs (loader, frame generation, upscaler) of the SDK release xmem takes FSR 4
+/// from, checked by hash: the folder VICTORY_FIDELITYFX_DIR names when FSR frame generation is on.
+const FIDELITYFX: &[(&str, &str)] = &[
+    ("amd_fidelityfx_loader_dx12.dll", "e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb"),
+    ("amd_fidelityfx_framegeneration_dx12.dll", "e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6"),
+    ("amd_fidelityfx_upscaler_dx12.dll", "aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace"),
+];
+const FIDELITYFX_URL: &str = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin";
+
+pub fn ffx_dir(l: &Laurel) -> PathBuf {
+    l.home.join("deps/fidelityfx")
+}
+
+pub fn ffx_ready(l: &Laurel) -> bool {
+    FIDELITYFX.iter().all(|(f, _)| ffx_dir(l).join(f).exists())
+}
+
+pub fn ffx_command(l: &Laurel) -> Cmd {
+    let body = r#"set -e
+mkdir -p "$1"; cd "$1"; url="$2"; shift 2
+while [ $# -gt 0 ]; do
+  echo "fetching $1"
+  curl -fL --retry 3 -sS -o "$1.part" "$url/$1"
+  echo "$2  $1.part" | sha256sum -c --status || { echo "$1 is not the file expected"; rm -f "$1.part"; exit 1; }
+  mv "$1.part" "$1"; shift 2
+done
+echo "FidelityFX frame generation files in place""#;
+    let mut argv: Vec<String> = vec!["bash".into(), "-c".into(), body.into(), "laurel".into(), ffx_dir(l).display().to_string(), FIDELITYFX_URL.into()];
+    for (f, h) in FIDELITYFX {
+        argv.push(f.to_string());
+        argv.push(h.to_string());
+    }
+    Cmd { argv, env: vec![], cwd: l.home.clone() }
+}
+
 // ------------------------------------------------------------------------------- mod menu
 /// Z-ROX's injector, as added (it puts its mod menu into the running game: nothing on disk changes).
 pub fn zrox_exe(l: &Laurel) -> PathBuf {
@@ -733,7 +784,10 @@ pub fn nv_command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
     };
     // switches: VICTORY_* through `play --set` (play clears others it finds in the environment),
     // the rest (driver, Wine, layer settings) through the environment
-    let vars = crate::backend::vars(b);
+    let mut vars = crate::backend::vars(b);
+    if fsr_fg_on(b) {
+        vars.push(("VICTORY_FIDELITYFX_DIR".into(), win(ffx_dir(l))));
+    }
     let (victory, other): (Vec<_>, Vec<_>) = vars.into_iter().partition(|(k, _)| k.starts_with("VICTORY_"));
     env.extend(other);
     let dxc = [("VICTORY_DXC".to_string(), win(dxc_dir(l))), ("VICTORY_DXIL".to_string(), win(dxc_dir(l).join("dxil.dll")))];
@@ -955,6 +1009,47 @@ mod tests {
             check(&c);
             assert!(c.argv[2].contains("runinprefix") || c.env.iter().any(|(k, v)| k == "PROTON_VERB" && v == "runinprefix"));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FSR frame generation: offered where the build's code has its switch (not on the NVIDIA fork),
+    /// and then its switch and AMD's folder go to the launch.
+    #[test]
+    fn fsr_frame_generation() {
+        let dir = std::env::temp_dir().join(format!("laurel-ffx-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("fork/apps/victory/src")).unwrap();
+        std::fs::write(dir.join("fork/apps/victory/src/main.rs"), "Play(play::Play)").unwrap();
+        let mut l = Laurel { home: dir.clone(), cfg: Default::default() };
+        l.cfg.gpu = "amd".into();
+        let mut cat = std::collections::BTreeMap::new();
+        let amd = Build { id: "a".into(), kind: "repo".into(), source: dir.join("amd").display().to_string(), ..Default::default() };
+        assert_eq!(fsr_fg_switch(&l, &amd, &cat), None);
+        cat.insert("VICTORY_FIDELITYFX_FRAMEGEN".to_string(), Default::default());
+        assert_eq!(fsr_fg_switch(&l, &amd, &cat), Some("VICTORY_FIDELITYFX_FRAMEGEN"));
+        let fork = Build { id: "f".into(), kind: "repo".into(), source: dir.join("fork").display().to_string(), ..Default::default() };
+        assert_eq!(fsr_fg_switch(&l, &fork, &cat), None, "needs DLSS there");
+        let mut on = amd.clone();
+        on.values.insert("VICTORY_FIDELITYFX_FRAMEGEN".into(), "1".into());
+        assert!(fsr_fg_on(&on) && !fsr_fg_on(&amd));
+        l.cfg.builds.push(on.clone());
+        let pairs = crate::backend::pairs_for_test(&l, &on);
+        assert!(pairs.iter().any(|p| p == "VICTORY_FIDELITYFX_FRAMEGEN=1"));
+        assert!(pairs.iter().any(|p| p.starts_with("VICTORY_FIDELITYFX_DIR=") && p.contains("fidelityfx")));
+        assert!(Command::new("bash").args(["-n", "-c", &ffx_command(&l).argv[2]]).status().unwrap().success());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The download itself, against AMD's files (LAUREL_NET_TEST=1: it fetches about 85 MB).
+    #[test]
+    fn ffx_download() {
+        if std::env::var_os("LAUREL_NET_TEST").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("laurel-ffx-net-{}", std::process::id()));
+        let l = Laurel { home: dir.clone(), cfg: Default::default() };
+        let c = ffx_command(&l);
+        assert!(Command::new(&c.argv[0]).args(&c.argv[1..]).status().unwrap().success());
+        assert!(ffx_ready(&l));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

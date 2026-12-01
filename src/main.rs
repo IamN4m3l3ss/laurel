@@ -212,6 +212,19 @@ impl State {
     }
 }
 
+/// Frame generation's choices for a build: off, the game's own FSR (when its code has it), and
+/// lsfg-vk's multipliers (when lsfg-vk was found to work). (label, value)
+fn fg_choices(l: &Laurel, b: &Build, cat: &Catalog) -> Vec<(&'static str, &'static str)> {
+    let mut v = vec![("Off", "1")];
+    if runtime::fsr_fg_switch(l, b, cat).is_some() {
+        v.push(("FSR (the game's)", "fsr"));
+    }
+    if backend::lsfg_status(l).0 {
+        v.extend([("lsfg-vk 2×", "2"), ("lsfg-vk 3×", "3"), ("lsfg-vk 4×", "4")]);
+    }
+    v
+}
+
 // ----------------------------------------------------------------------------------- options
 fn opt_row(st: &mut State, d: &options::Def, b: &Build, cat: &Catalog) -> Option<Opt> {
     let l = &st.l;
@@ -247,6 +260,20 @@ fn opt_row(st: &mut State, d: &options::Def, b: &Build, cat: &Catalog) -> Option
         return Some(o);
     }
     if d.id == "fg" {
+        // the build's own FSR frame generation (when it has it), then lsfg-vk's (when it works)
+        let choices = fg_choices(l, b, cat);
+        if choices.len() > 1 {
+            o.kind = 1;
+            let cur = if runtime::fsr_fg_on(b) { "fsr".to_string() } else { b.fg.to_string() };
+            o.index = choices.iter().position(|(_, v)| *v == cur).unwrap_or(0) as i32;
+            o.choices = model(choices.iter().map(|(t, _)| ss(t)).collect());
+            if runtime::fsr_fg_on(b) {
+                o.note = ss("the game's own, with its depth and motion");
+            } else if !backend::lsfg_status(l).0 && runtime::fsr_fg_switch(l, b, cat).is_some() {
+                o.note = ss("lsfg-vk: Check it in Settings → Game");
+            }
+            return Some(o);
+        }
         let (ok, why) = backend::lsfg_status(l);
         if !ok {
             o.kind = 3;
@@ -1077,6 +1104,7 @@ fn start_next(st: &mut State) {
         "dxc" => Some(runtime::dxc_command(l)),
         "patches" => runtime::patches_command(l, &id),
         "splitcache" => backend::split_cache_command(l),
+        "ffx" => Some(runtime::ffx_command(l)),
         "controller" => Some(runtime::ps_xinput_command(l, id == "1")),
         "ge" => Some(runtime::ge_command()),
         "xwin" => Some(backend::Cmd { argv: vec!["cargo".into(), "install".into(), "--locked".into(), "cargo-xwin".into()], env: vec![], cwd: l.home.clone() }),
@@ -1291,6 +1319,9 @@ fn play(st: &mut State) {
     }
     if kind == runtime::Kind::Plain && !runtime::dxc_ready(&st.l) {
         st.enqueue("dxc", &b.id);
+    }
+    if runtime::fsr_fg_on(&b) && !runtime::ffx_ready(&st.l) {
+        st.enqueue("ffx", &b.id);
     }
     if !st.l.exe(&b).exists() {
         st.enqueue("build", &b.id);
@@ -1818,6 +1849,34 @@ fn wire(app: &App, s: &S) {
                 (_, Some(p)) => set_wine(st, Some(p)),
                 _ => {}
             }
+        }
+        // frame generation: its own list (FSR where the build has it)
+        if id.as_str() == "fg" {
+            if let Some(b) = st.build() {
+                let cat = st.catalog(&b);
+                let choices = fg_choices(&st.l, &b, &cat);
+                let switch = runtime::fsr_fg_switch(&st.l, &b, &cat);
+                if let Some((_, v)) = choices.get(i as usize).copied() {
+                    st.edit(|x| {
+                        x.values.remove("VICTORY_FSR_FRAMEGEN");
+                        x.values.remove("VICTORY_FIDELITYFX_FRAMEGEN");
+                        if v == "fsr" {
+                            x.fg = 1;
+                            if let Some(s) = switch {
+                                x.values.insert(s.into(), "1".into());
+                            }
+                        } else {
+                            x.fg = v.parse().unwrap_or(1);
+                        }
+                    });
+                    if v == "fsr" && !runtime::ffx_ready(&st.l) {
+                        st.enqueue("ffx", &b.id);
+                        start_next(st);
+                    }
+                }
+            }
+            refresh(&app, st);
+            return;
         }
         if let Some(d) = options::def(&id) {
             if let Kind::Choice(list) = d.kind {
