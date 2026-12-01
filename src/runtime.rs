@@ -844,6 +844,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// On AMD a build named like the NVIDIA fork does not fit: the screen shows the first that does.
+    #[test]
+    fn a_build_for_the_other_card_is_not_shown() {
+        let mut l = Laurel { home: PathBuf::from("/nonexistent"), cfg: Default::default() };
+        l.cfg.gpu = "amd".into();
+        let nv = Build { id: "nv".into(), kind: "repo".into(), source: "/x/VIctory-NVIDIA".into(), ..Default::default() };
+        let amd = Build { id: "amd".into(), kind: "repo".into(), source: "/x/victory-amd".into(), ..Default::default() };
+        assert!(!fits(&l, &nv) && fits(&l, &amd));
+    }
+
     /// A patch turned on is applied, turned off is taken back, and the rest of the repo is left alone.
     #[test]
     fn patches_apply_and_come_back() {

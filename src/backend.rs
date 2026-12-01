@@ -535,7 +535,13 @@ pub fn launch(l: &Laurel, b: &Build) -> std::io::Result<(Child, PathBuf)> {
     std::fs::write(logs.join("latest.txt"), format!("{}\n", log.display()))?;
     let mut argv = cmd.argv.clone();
     let mut env = cmd.env.clone();
-    env.push(("MANGOHUD_CONFIGFILE".into(), mangohud_conf(l, b).display().to_string()));
+    if b.hud {
+        env.push(("MANGOHUD_CONFIGFILE".into(), mangohud_conf(l, b).display().to_string()));
+    } else {
+        // off is off: a MangoHud turned on for the whole session (MANGOHUD=1, its layer) showed
+        // anyway, with the last config Laurel wrote
+        env.extend([("MANGOHUD".into(), "0".into()), ("DISABLE_MANGOHUD".into(), "1".into())]);
+    }
     let (w, h) = b.gs_size.split_once('x').unwrap_or(("2560", "1440"));
     if b.display == "gamescope" {
         let mut gs: Vec<String> = ["gamescope", "-W", w, "-H", h, "-w", w, "-h", h, "-r", &b.gs_refresh.max(30).to_string(), "-f", "--force-grab-cursor"].map(String::from).to_vec();
@@ -771,7 +777,7 @@ pub fn checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
     } else if off.is_empty() {
         "xmem: patched RADV, vkd3d-proton, prefix".into()
     } else {
-        format!("xmem · stock {} (Runtime)", off.join(", "))
+        format!("xmem · stock {} (Settings → Runtime)", off.join(", "))
     };
     out.push(row("runtime", built && !radv_missing, "Runtime", detail, if built { "" } else { "Set up" }));
     let conf = run_conf(l);

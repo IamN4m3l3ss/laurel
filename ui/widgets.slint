@@ -82,11 +82,16 @@ export component Toggle inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: pointer;
         // only reports it: Laurel sets checked (keeping it bound to the row's value)
-        clicked => { root.toggled(!root.checked); }
+        clicked => { UiLog.event(root.checked ? "switch clicked, to off" : "switch clicked, to on"); root.toggled(!root.checked); }
     }
 }
 
 // A dropdown: the current choice; a click opens the list under it.
+/// What the widgets do, for Laurel's own log (a report then shows where a click went).
+export global UiLog {
+    callback event(string);
+}
+
 export component Select inherits Rectangle {
     in property <[string]> choices;
     in-out property <int> index;
@@ -113,7 +118,7 @@ export component Select inherits Rectangle {
     ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => { popup.show(); }
+        clicked => { UiLog.event("list opened at \{root.index}: " + (root.index >= 0 && root.index < root.choices.length ? root.choices[root.index] : "")); popup.show(); }
     }
     popup := PopupWindow {
         x: 0; y: root.height + 2px;
@@ -135,7 +140,7 @@ export component Select inherits Rectangle {
                         }
                     }
                     // only reports the choice: Laurel sets the index (keeping it bound to the row's value)
-                    ita := TouchArea { mouse-cursor: pointer; clicked => { root.chosen(i); } }
+                    ita := TouchArea { mouse-cursor: pointer; clicked => { UiLog.event("list item \{i} clicked: " + c); root.chosen(i); } }
                 }
             }
         }

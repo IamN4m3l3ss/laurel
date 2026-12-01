@@ -163,8 +163,12 @@ impl State {
         c
     }
 
+    /// Changes the build on screen. (That was the saved current build: when it does not fit the card,
+    /// the screen shows the first that does, and changes went to the one not shown: a choice made
+    /// in a list then never showed.)
     fn edit(&mut self, f: impl FnOnce(&mut Build)) {
-        if let Some(b) = self.l.current_mut() {
+        let Some(id) = self.build().map(|b| b.id) else { return };
+        if let Some(b) = self.l.cfg.builds.iter_mut().find(|b| b.id == id) {
             f(b);
         }
         self.l.save();
@@ -292,7 +296,14 @@ fn opt_row(st: &mut State, d: &options::Def, b: &Build, cat: &Catalog) -> Option
 
 fn launch_rows(st: &mut State, b: &Build) -> Vec<Opt> {
     let cat = st.catalog(b);
-    DEFS.iter().filter(|d| d.place == MAIN).filter_map(|d| opt_row(st, d, b, &cat)).collect()
+    let mut rows: Vec<Opt> = DEFS.iter().filter(|d| d.place == MAIN).filter_map(|d| opt_row(st, d, b, &cat)).collect();
+    // the controller: the prefix's, for every build that runs in it
+    let state = runtime::ps_xinput_on(&st.l);
+    let mut pad = opt("r:controller", "PlayStation controller", if state.is_some() { "DualSense, DualShock as an Xbox one".into() } else { "set once the prefix is made".into() }, 0);
+    pad.on = state.unwrap_or(st.l.cfg.ps_xinput);
+    pad.enabled = state.is_some();
+    rows.push(pad);
+    rows
 }
 
 fn matches(search: &str, parts: &[&str]) -> bool {
@@ -566,6 +577,11 @@ fn runtime_groups(st: &mut State) -> Vec<Group> {
                 index = i as i32 + 1;
             }
         }
+        // a Proton set in run.conf from somewhere Laurel does not look: shown as it is, not as System Wine
+        if let Some(c) = current.filter(|c| !system && index == 0 && !c.is_empty()) {
+            names.push(ss(format!("{} (set in run.conf)", Path::new(&c).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(c.clone()))));
+            index = names.len() as i32 - 1;
+        }
         let mut w = opt("r:wine", "Wine", "for every build; another Wine wants its own prefix".into(), 1);
         w.choices = model(names);
         w.index = index;
@@ -583,16 +599,6 @@ fn runtime_groups(st: &mut State) -> Vec<Group> {
     let mut open = opt("r:openprefix", "Open the prefix", String::new(), 3);
     open.action = ss("Open");
     groups.push(Group { title: ss("PREFIX"), note: ss(""), opts: model(vec![p, new, open]) });
-
-    // controllers: the game reads XInput; PlayStation pads become that through SDL
-    let state = runtime::ps_xinput_on(&st.l);
-    let mut pad = opt("r:controller", "PlayStation controllers as Xbox", match state {
-        None => "for DualSense and DualShock; the prefix is made first".into(),
-        Some(_) => "DualSense and DualShock through SDL, as the XInput controller the game reads (winebus DisableHidraw)".into(),
-    }, 0);
-    pad.on = state.unwrap_or(st.l.cfg.ps_xinput);
-    pad.enabled = state.is_some();
-    groups.push(Group { title: ss("CONTROLLER"), note: ss(""), opts: model(vec![pad]) });
 
     // every prefix, with what it holds and the Wine it was made with; Laurel's own can go
     let mut rows = vec![];
@@ -855,22 +861,26 @@ fn refresh_checks(app: &App, st: &mut State) {
 fn refresh_sheet(app: &App, st: &mut State) {
     let Some(b) = st.build() else { return };
     match app.get_sheet().as_str() {
-        "settings" => {
-            let search = app.get_search().to_string();
-            let g = settings_groups(st, &b, &search);
-            app.set_groups(model(g));
-            let (sw, note, groups, index) = switch_rows(st, &b, &search);
-            app.set_switches(model(sw));
-            app.set_switches_note(ss(note));
-            app.set_switch_groups(model(groups));
-            app.set_switch_group_index(index);
-            app.set_extra_env(ss(&b.extra));
-        }
+        // Settings: what its open tab shows (Runtime counts prefixes and checks patches: only there)
+        "settings" => match app.get_settings_tab() {
+            0 | 1 => {
+                let search = app.get_search().to_string();
+                let g = settings_groups(st, &b, &search);
+                app.set_groups(model(g));
+                let (sw, note, groups, index) = switch_rows(st, &b, &search);
+                app.set_switches(model(sw));
+                app.set_switches_note(ss(note));
+                app.set_switch_groups(model(groups));
+                app.set_switch_group_index(index);
+                app.set_extra_env(ss(&b.extra));
+            }
+            2 => {
+                let g = runtime_groups(st);
+                app.set_runtime_groups(model(g));
+            }
+            _ => refresh_laurel(app, st),
+        },
         "saves" => refresh_saves(app, st, &b),
-        "runtime" => {
-            let g = runtime_groups(st);
-            app.set_runtime_groups(model(g));
-        }
         "builds" => refresh_builds(app, st),
         "logs" => {
             app.set_log_tab(st.log_tab);
@@ -995,7 +1005,15 @@ fn refresh_builds(app: &App, st: &mut State) {
         app.set_remove_confirm(ss(if cloned { "Click again: remove and delete the clone" } else { "Click again to remove" }));
         app.set_b_detail(ss(format!("{} · saves in {} · exe {}", if x.kind == "xmem" { "the xmem runtime's own build" } else { "a repo run on the xmem runtime" }, l.saves(x).display(), l.exe(x).display())));
     }
-    sync(app.get_globals(), global_rows(st), same_opt, |m| app.set_globals(m));
+    // the game folder, where the first start points to (the rest of Laurel's own is in Settings)
+    let game: Vec<Opt> = global_rows(st).into_iter().filter(|o| o.id.starts_with("g:game") || o.id == "g:pickgame").collect();
+    sync(app.get_game_opts(), game, same_opt, |m| app.set_game_opts(m));
+}
+
+/// Settings → Laurel: Laurel's own options and Clean up.
+fn refresh_laurel(app: &App, st: &mut State) {
+    let own: Vec<Opt> = global_rows(st).into_iter().filter(|o| !(o.id.starts_with("g:game") || o.id == "g:pickgame")).collect();
+    sync(app.get_globals(), own, same_opt, |m| app.set_globals(m));
     let left: Vec<Item> = st
         .leftovers
         .iter()
@@ -1606,6 +1624,15 @@ fn follow_log(st: &mut State) {
 
 // ------------------------------------------------------------------------------------ wiring
 fn wire(app: &App, s: &S) {
+    // what the widgets did, into Laurel's own log (try: never while Laurel itself is busy with it)
+    {
+        let s = s.clone();
+        app.global::<UiLog>().on_event(move |e| {
+            if let Ok(mut st) = s.try_borrow_mut() {
+                st.note(&format!("ui: {e}"));
+            }
+        });
+    }
     macro_rules! cb {
         ($method:ident, |$st:ident, $app:ident $(, $arg:ident : $t:ty)*| $body:block) => {{
             let s = s.clone();
@@ -1619,6 +1646,7 @@ fn wire(app: &App, s: &S) {
         }};
     }
     cb!(on_profile_chosen, |st, app, i: i32| {
+        st.note(&format!("ui: build chosen: {i}"));
         if let Some(id) = st.visible.get(i as usize).cloned() {
             st.l.cfg.current = id;
             st.l.save();
@@ -1629,6 +1657,7 @@ fn wire(app: &App, s: &S) {
         refresh(&app, st);
     });
     cb!(on_preset_chosen, |st, app, i: i32| {
+        st.note(&format!("ui: preset chosen: {i}"));
         let i = i as usize;
         if i >= st.preset_offset {
             if let (Some(p), Some(b)) = (st.preset_list.get(i - st.preset_offset).cloned(), st.build()) {
@@ -1641,6 +1670,7 @@ fn wire(app: &App, s: &S) {
         refresh(&app, st);
     });
     cb!(on_play, |st, app| {
+        st.note("ui: Play pressed");
         play(st);
         refresh(&app, st);
     });
@@ -1667,6 +1697,7 @@ fn wire(app: &App, s: &S) {
         refresh_sheet(&app, st);
     });
     cb!(on_opt_toggled, |st, app, id: SharedString, v: bool| {
+        st.note(&format!("ui: {id} set to {v}"));
         if id.as_str() == "r:controller" {
             st.l.cfg.ps_xinput = v;
             st.l.save();
@@ -1717,6 +1748,7 @@ fn wire(app: &App, s: &S) {
         refresh(&app, st);
     });
     cb!(on_opt_chosen, |st, app, id: SharedString, i: i32| {
+        st.note(&format!("ui: {id} chosen: {i}"));
         match id.as_str() {
             "r:gpu" => {
                 st.l.cfg.gpu = if i == 1 { "nvidia".into() } else { "amd".into() };
@@ -1754,7 +1786,12 @@ fn wire(app: &App, s: &S) {
         }
         st.l.save();
         if id.as_str() == "g:wine" || id.as_str() == "r:wine" {
-            set_wine(st, if i == 0 { None } else { backend::protons().get(i as usize - 1).cloned() });
+            // (the entry for a Proton set in run.conf, past the list, keeps it)
+            match (i, backend::protons().get((i as usize).saturating_sub(1)).cloned()) {
+                (0, _) => set_wine(st, None),
+                (_, Some(p)) => set_wine(st, Some(p)),
+                _ => {}
+            }
         }
         if let Some(d) = options::def(&id) {
             if let Kind::Choice(list) = d.kind {
@@ -1778,6 +1815,7 @@ fn wire(app: &App, s: &S) {
         refresh(&app, st);
     });
     cb!(on_opt_action, |st, app, id: SharedString| {
+        st.note(&format!("ui: {id} pressed"));
         match id.as_str() {
             "VICTORY_FSR_4K" => {
                 st.enqueue("fsr4", &st.l.cfg.current.clone());
@@ -1841,6 +1879,7 @@ fn wire(app: &App, s: &S) {
         refresh(&app, st);
     });
     cb!(on_fix, |st, app, key: SharedString| {
+        st.note(&format!("ui: Status {key} pressed"));
         let cur = st.l.cfg.current.clone();
         match key.as_str() {
             "all" => {
@@ -2125,6 +2164,13 @@ fn wire(app: &App, s: &S) {
         copy_text(st, &text, "Copied the log");
         refresh_live(&app, st);
     });
+    cb!(on_settings_tab_chosen, |st, app, i: i32| {
+        app.set_settings_tab(i);
+        if i == 2 {
+            st.prefix_sizes.clear();
+        }
+        refresh_sheet(&app, st);
+    });
     cb!(on_logs_tab, |st, app, i: i32| {
         st.log_tab = i;
         refresh_sheet(&app, st);
@@ -2313,6 +2359,62 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         return Ok(());
     }
+    // laurel --click-test <dir> <width> <height> "<steps>": plays mouse steps on the window without a
+    // display (scroll:x,y,dy · click:x,y · shot:name), saving a picture per shot, and prints what
+    // Laurel's log got: to reproduce a click that is lost
+    if args.get(1).map(String::as_str) == Some("--click-test") {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::LogicalPosition;
+        let dir = PathBuf::from(&args[2]);
+        let (w, h): (usize, usize) = (args[3].parse().unwrap(), args[4].parse().unwrap());
+        let win = headless::window();
+        slint::platform::set_platform(Box::new(headless::Platform(win.clone()))).unwrap();
+        let app = App::new()?;
+        theme::apply(&app.global::<Theme>(), &theme::load());
+        let s: S = Rc::new(RefCell::new(new_state()));
+        wire(&app, &s);
+        // LAUREL_TEST_SCALE=1.5: a display scaled as many are (fractional scaling)
+        if let Some(sc) = std::env::var("LAUREL_TEST_SCALE").ok().and_then(|v| v.parse::<f32>().ok()) {
+            win.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: sc });
+        }
+        win.set_size(slint::PhysicalSize::new(w as u32, h as u32));
+        refresh(&app, &mut s.borrow_mut());
+        app.show()?;
+        headless::render(&win, w, h, &dir.join("0-start.png").display().to_string());
+        let xy = |v: &str| -> (f32, f32, f32) {
+            let n: Vec<f32> = v.split(',').map(|x| x.parse().unwrap()).collect();
+            (n[0], n[1], n.get(2).copied().unwrap_or(0.0))
+        };
+        for step in args[5].split(';').map(str::trim).filter(|x| !x.is_empty()) {
+            let (what, v) = step.split_once(':').unwrap();
+            match what {
+                "click" => {
+                    let (x, y, _) = xy(v);
+                    let position = LogicalPosition::new(x, y);
+                    win.dispatch_event(WindowEvent::PointerMoved { position });
+                    win.dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+                    win.dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+                }
+                "scroll" => {
+                    let (x, y, dy) = xy(v);
+                    let position = LogicalPosition::new(x, y);
+                    win.dispatch_event(WindowEvent::PointerMoved { position });
+                    win.dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: dy });
+                }
+                "shot" => headless::render(&win, w, h, &dir.join(format!("{v}.png")).display().to_string()),
+                _ => {}
+            }
+            slint::platform::update_timers_and_animations();
+            println!("{step}");
+        }
+        for l in s.borrow().laurel_lines.iter().filter(|l| l.contains("ui")) {
+            println!("  {l}");
+        }
+        let launch = app.get_launch();
+        let console = (0..launch.row_count()).filter_map(|i| launch.row_data(i)).find(|o| o.id == "console");
+        println!("console row index now: {:?}", console.map(|o| o.index));
+        return Ok(());
+    }
     // laurel --snapshot <out.png> [panel] [search]: renders the window without a display (for tests)
     if args.get(1).map(String::as_str) == Some("--snapshot") {
         let (w, h) = (1100usize, 720usize);
@@ -2324,7 +2426,13 @@ fn main() -> Result<(), slint::PlatformError> {
         wire(&app, &s);
         win.set_size(slint::PhysicalSize::new(w as u32, h as u32));
         app.set_app_version(ss(selfupdate::current()));
-        app.set_sheet(ss(args.get(3).cloned().unwrap_or_default()));
+        // "runtime", "switches", "laurel": Settings on that tab
+        let sheet = args.get(3).cloned().unwrap_or_default();
+        let tab = ["game", "switches", "runtime", "laurel"].iter().position(|t| *t == sheet);
+        if let Some(t) = tab {
+            app.set_settings_tab(t as i32);
+        }
+        app.set_sheet(ss(if tab.is_some() { "settings".into() } else { sheet }));
         if args.get(3).map(String::as_str) == Some("gpu") {
             ask_gpu(&app, &s.borrow(), true);
         }

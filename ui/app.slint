@@ -1,5 +1,6 @@
 import { Theme } from "theme.slint";
-import { Btn, IconBtn, Toggle, Select, Field, Chip, Bar, Card, Row, Icon } from "widgets.slint";
+import { Btn, IconBtn, Toggle, Select, Field, Chip, Bar, Card, Row, Icon, UiLog } from "widgets.slint";
+export { UiLog }
 export { Theme }
 
 // kind: 0 toggle, 1 choice, 2 text, 3 button, 4 chip (information only)
@@ -171,6 +172,8 @@ export component App inherits Window {
     in property <[Item]> leftovers;
     in property <[Group]> runtime-groups;
     in property <string> app-version;
+    in-out property <int> settings-tab;
+    in property <[Opt]> game-opts;
     in property <string> deps-note;
     in property <string> deps-cmd;
     in property <bool> deps-needed;
@@ -208,6 +211,7 @@ export component App inherits Window {
     callback open-folder(string);
     callback build-branch(int);
     callback logs-copy();
+    callback settings-tab-chosen(int);
     callback switch-group(int);
     callback switch-note(string, string);
 
@@ -231,7 +235,6 @@ export component App inherits Window {
             IconBtn { icon: @image-url("icons/gear.svg"); label: "Settings"; active: sheet == "settings"; clicked => { sheet = "settings"; opened("settings"); } }
             IconBtn { icon: @image-url("icons/save.svg"); label: "Saves"; active: sheet == "saves"; clicked => { sheet = "saves"; opened("saves"); } }
             IconBtn { icon: @image-url("icons/layers.svg"); label: "Builds"; active: sheet == "builds"; clicked => { sheet = "builds"; opened("builds"); } }
-            IconBtn { icon: @image-url("icons/chip.svg"); label: "Runtime"; active: sheet == "runtime"; clicked => { sheet = "runtime"; opened("runtime"); } }
             IconBtn { icon: @image-url("icons/terminal.svg"); label: "Logs"; active: sheet == "logs"; clicked => { sheet = "logs"; opened("logs"); } }
         }
 
@@ -382,23 +385,103 @@ export component App inherits Window {
     // ---------------------------------------------------------------------- panels
     if sheet == "settings": Sheet {
         title: "Settings";
+        panel-width: 700px;
         close => { sheet = ""; }
-        Field {
-            text <=> search; placeholder: "Search settings and switches…";
+        HorizontalLayout {
+            spacing: 6px;
+            IconBtn { icon: @image-url("icons/sliders.svg"); label: "Game"; active: settings-tab == 0; clicked => { settings-tab-chosen(0); } }
+            IconBtn { icon: @image-url("icons/terminal.svg"); label: "Switches"; active: settings-tab == 1; clicked => { settings-tab-chosen(1); } }
+            IconBtn { icon: @image-url("icons/chip.svg"); label: "Runtime"; active: settings-tab == 2; clicked => { settings-tab-chosen(2); } }
+            IconBtn { icon: @image-url("icons/gear.svg"); label: "Laurel"; active: settings-tab == 3; clicked => { settings-tab-chosen(3); } }
+        }
+        // Game and Switches: one search for both (what matches on the other tab is said)
+        if settings-tab <= 1: Field {
+            text <=> search; placeholder: settings-tab == 0 ? "Search settings…" : "Search switches…";
             icon: @image-url("icons/search.svg"); has-icon: true;
             edited(t) => { searched(t); }
         }
-        HorizontalLayout {
-            spacing: 8px;
-            preset-name := Field { placeholder: "Name for the current settings…"; horizontal-stretch: 1; }
-            Btn { text: "Save as preset"; enabled: preset-name.text != ""; clicked => { preset-save(preset-name.text); preset-name.text = ""; } }
-            Btn { text: "Delete preset"; danger: true; enabled: preset-custom; clicked => { preset-delete(); } }
+
+        // ---------------------------------------------------------------- Game: this build's settings
+        if settings-tab == 0: VerticalLayout {
+            spacing: 10px;
+            Text { text: "This build's settings. The main screen has the ones changed most; presets keep a set of them."; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
+            HorizontalLayout {
+                spacing: 8px;
+                preset-name := Field { placeholder: "Name for the current settings…"; horizontal-stretch: 1; }
+                Btn { text: "Save as preset"; enabled: preset-name.text != ""; clicked => { preset-save(preset-name.text); preset-name.text = ""; } }
+                Btn { text: "Delete preset"; danger: true; enabled: preset-custom; clicked => { preset-delete(); } }
+            }
+            for g in groups: VerticalLayout {
+                spacing: 0px;
+                SectionTitle { text: g.title; height: 26px; vertical-alignment: bottom; }
+                if g.note != "": Text { text: g.note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
+                for o[i] in g.opts: VerticalLayout {
+                    if i > 0: Rectangle { height: 1px; background: Theme.border.with-alpha(0.6); }
+                    OptView {
+                        opt: o;
+                        toggled(id, v) => { opt-toggled(id, v); }
+                        chosen(id, idx) => { opt-chosen(id, idx); }
+                        text-done(id, t) => { opt-text(id, t); }
+                        action(id) => { opt-action(id); }
+                    }
+                }
+            }
         }
-        for g in groups: VerticalLayout {
+
+        // ---------------------------------------------------------------- Switches: everything the build reads
+        if settings-tab == 1: VerticalLayout {
+            spacing: 10px;
+            HorizontalLayout {
+                height: 34px; spacing: 8px;
+                Text { text: switches-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; vertical-alignment: center; min-width: 0px; horizontal-stretch: 1; }
+                Select { width: 200px; y: 2px; choices: switch-groups; index: switch-group-index; chosen(i) => { switch-group(i); } }
+            }
+            for sw in switches: VerticalLayout {
+                spacing: 3px; padding-top: 6px; padding-bottom: 6px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: sw.name; color: sw.set ? Theme.accent : Theme.text; font-size: Theme.normal; font-weight: sw.set ? 700 : 400; overflow: elide; vertical-alignment: center; min-width: 0px; horizontal-stretch: 1; }
+                    Chip { text: sw.group; y: 4px; }
+                    Field { width: 130px; text: sw.value; placeholder: "not set"; accepted(t) => { switch-edited(sw.name, t); } }
+                }
+                if sw.doc != "": Text { text: sw.doc; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
+                Field { height: 26px; text: sw.note; placeholder: "your note (kept for every build)"; accepted(t) => { switch-note(sw.name, t); } }
+            }
+            Row {
+                label: "More environment"; note: "Anything else, as NAME=value pairs.";
+                Field { width: 260px; y: (parent.height - self.height) / 2; text: extra-env; placeholder: "NAME=value …"; accepted(t) => { extra-edited(t); } }
+            }
+        }
+
+        // ---------------------------------------------------------------- Runtime: what runs the builds
+        if settings-tab == 2: VerticalLayout {
             spacing: 0px;
-            SectionTitle { text: g.title; height: 26px; vertical-alignment: bottom; }
-            if g.note != "": Text { text: g.note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
-            for o[i] in g.opts: VerticalLayout {
+            Text {
+                text: "What runs your builds, piece by piece: the card (which decides the launch path), Wine or Proton, the prefix, and patches.";
+                color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px;
+            }
+            for g in runtime-groups: VerticalLayout {
+                spacing: 0px;
+                SectionTitle { text: g.title; height: 26px; vertical-alignment: bottom; }
+                if g.note != "": Text { text: g.note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
+                for o[i] in g.opts: VerticalLayout {
+                    if i > 0: Rectangle { height: 1px; background: Theme.border.with-alpha(0.6); }
+                    OptView {
+                        opt: o;
+                        toggled(id, v) => { opt-toggled(id, v); }
+                        chosen(id, idx) => { opt-chosen(id, idx); }
+                        text-done(id, t) => { opt-text(id, t); }
+                        action(id) => { opt-action(id); }
+                    }
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------- Laurel: itself, its folder
+        if settings-tab == 3: VerticalLayout {
+            spacing: 0px;
+            SectionTitle { text: "LAUREL"; height: 26px; vertical-alignment: bottom; }
+            for o[i] in globals: VerticalLayout {
                 if i > 0: Rectangle { height: 1px; background: Theme.border.with-alpha(0.6); }
                 OptView {
                     opt: o;
@@ -408,27 +491,13 @@ export component App inherits Window {
                     action(id) => { opt-action(id); }
                 }
             }
-        }
-        HorizontalLayout {
-            height: 34px; spacing: 8px;
-            SectionTitle { text: "SWITCHES"; vertical-alignment: center; horizontal-stretch: 1; }
-            Select { width: 200px; y: 2px; choices: switch-groups; index: switch-group-index; chosen(i) => { switch-group(i); } }
-        }
-        Text { text: switches-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
-        for s in switches: VerticalLayout {
-            spacing: 3px; padding-top: 6px; padding-bottom: 6px;
             HorizontalLayout {
-                spacing: 8px;
-                Text { text: s.name; color: s.set ? Theme.accent : Theme.text; font-size: Theme.normal; font-weight: s.set ? 700 : 400; overflow: elide; vertical-alignment: center; min-width: 0px; horizontal-stretch: 1; }
-                Chip { text: s.group; y: 4px; }
-                Field { width: 130px; text: s.value; placeholder: "not set"; accepted(t) => { switch-edited(s.name, t); } }
+                height: 40px;
+                SectionTitle { text: "CLEAN UP"; vertical-alignment: bottom; horizontal-stretch: 1; }
+                Btn { y: 12px; text: "Find leftovers"; clicked => { item-act("clean", "find"); } }
             }
-            if s.doc != "": Text { text: s.doc; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
-            Field { height: 26px; text: s.note; placeholder: "your note (kept for every build)"; accepted(t) => { switch-note(s.name, t); } }
-        }
-        Row {
-            label: "More environment"; note: "Anything else, as NAME=value pairs.";
-            Field { width: 260px; y: (parent.height - self.height) / 2; text: extra-env; placeholder: "NAME=value …"; accepted(t) => { extra-edited(t); } }
+            Text { text: leftovers-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
+            for it in leftovers: ItemView { item: it; busy: busy || playing; act(k) => { item-act("clean", k); } }
         }
     }
 
@@ -499,45 +568,13 @@ export component App inherits Window {
                 }
             }
         }
-        HorizontalLayout {
-            height: 30px;
-            SectionTitle { text: "CLEAN UP"; vertical-alignment: center; horizontal-stretch: 1; }
-            Btn { text: "Find leftovers"; clicked => { item-act("clean", "find"); } }
-        }
-        Text { text: leftovers-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
-        for it in leftovers: ItemView { item: it; busy: busy || playing; act(k) => { item-act("clean", k); } }
-        SectionTitle { text: "LAUREL"; height: 26px; vertical-alignment: bottom; }
-        for o in globals: OptView {
+        SectionTitle { text: "GAME"; height: 26px; vertical-alignment: bottom; }
+        for o in game-opts: OptView {
             opt: o;
             toggled(id, v) => { opt-toggled(id, v); }
             chosen(id, idx) => { opt-chosen(id, idx); }
             text-done(id, t) => { opt-text(id, t); }
             action(id) => { opt-action(id); }
-        }
-    }
-
-    if sheet == "runtime": Sheet {
-        title: "Runtime";
-        panel-width: 680px;
-        close => { sheet = ""; }
-        Text {
-            text: "What runs your builds, one piece at a time: the card (which decides the launch path), Wine or Proton, the prefix, and patches.";
-            color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px;
-        }
-        for g in runtime-groups: VerticalLayout {
-            spacing: 0px;
-            SectionTitle { text: g.title; height: 26px; vertical-alignment: bottom; }
-            if g.note != "": Text { text: g.note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
-            for o[i] in g.opts: VerticalLayout {
-                if i > 0: Rectangle { height: 1px; background: Theme.border.with-alpha(0.6); }
-                OptView {
-                    opt: o;
-                    toggled(id, v) => { opt-toggled(id, v); }
-                    chosen(id, idx) => { opt-chosen(id, idx); }
-                    text-done(id, t) => { opt-text(id, t); }
-                    action(id) => { opt-action(id); }
-                }
-            }
         }
     }
 
@@ -551,7 +588,7 @@ export component App inherits Window {
             VerticalLayout {
                 padding: 24px; spacing: 12px;
                 Text { text: "Which graphics card does this PC have?"; color: Theme.text; font-size: 20px; font-weight: 800; }
-                Text { text: "It decides how builds run: on AMD with xmem's patched driver, on NVIDIA with Proton. You can change it later under Runtime."; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                Text { text: "It decides how builds run: on AMD with xmem's patched driver, on NVIDIA with Proton. You can change it later in Settings → Runtime."; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
                 Text { text: gpu-note; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
                 Rectangle { vertical-stretch: 1; }
                 HorizontalLayout {

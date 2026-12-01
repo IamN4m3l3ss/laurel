@@ -199,10 +199,6 @@ impl Laurel {
         self.cfg.builds.iter().find(|b| b.id == self.cfg.current).or(self.cfg.builds.first())
     }
 
-    pub fn current_mut(&mut self) -> Option<&mut Build> {
-        let id = self.current()?.id.clone();
-        self.cfg.builds.iter_mut().find(|b| b.id == id)
-    }
 
     pub fn state_dir(&self, b: &Build) -> PathBuf {
         self.home.join("builds").join(&b.id)

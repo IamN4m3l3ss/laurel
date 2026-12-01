@@ -15,10 +15,11 @@ Build, run and switch between game builds on Linux, on AMD or NVIDIA.
 - **Runtime per build:** each build runs on what it brings. One with its own Linux runtime and
   patches is set up and run with those; one that sets itself up runs on Proton; a Windows build runs on
   the patched runtime, or on a plain Proton if you prefer. Any build can be set by hand.
-- **Runtime panel:** pick Wine or Proton, turn off the patched RADV, vkd3d-proton or wineserver one
-  at a time, and turn patches for the runtime or any build on and off.
-- **Controllers:** one switch makes DualSense and DualShock show up as the Xbox controller the game
-  reads.
+- **Settings in tabs:** the build's own settings, every switch it reads, the runtime and Laurel itself.
+  Under Runtime: pick Wine or Proton, turn off the patched RADV, vkd3d-proton or wineserver one at a
+  time, and turn patches for the runtime or any build on and off.
+- **Controllers:** one switch on the main screen makes DualSense and DualShock show up as the Xbox
+  controller the game reads.
 - **Prefixes:** changing Wine or Proton moves to a prefix made with it and keeps the old one for
   changing back. See every prefix with its size and Wine, and delete the ones you no longer need.
 - **Switch manager:** every switch a build reads, grouped by area, with the description from the
@@ -67,7 +68,7 @@ GE-Proton 11-15 is the default Wine on both (**Get GE** in Status downloads it).
 program that is missing, with the one command that installs them all (**Copy**), and a job that
 fails says what to do about it.
 
-![Runtime panel](assets/runtime.png)
+![Settings → Runtime](assets/runtime.png)
 
 ## The Laurel folder
 
@@ -78,7 +79,7 @@ fails says what to do about it.
 | `presets/` | your presets, one file each |
 | `cache/<build>/` | a build's translated shaders, pipelines and driver caches |
 | `patches/xmem/`, `patches/<build>/` | patches for the runtime or a build, each one on or off |
-| `prefixes/` | prefixes made from the Runtime panel |
+| `prefixes/` | prefixes made in Settings → Runtime |
 | `deps/` | the shader compiler for NVIDIA builds |
 | `builds/` | logs and sessions |
 
