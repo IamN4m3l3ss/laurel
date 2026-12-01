@@ -861,9 +861,9 @@ fn refresh_checks(app: &App, st: &mut State) {
     let (need, want) = advice::missing(&st.l, &b);
     let note = match (need.is_empty(), want.is_empty()) {
         (true, true) => String::new(),
-        (false, true) => format!("Not installed, needed: {}", need.join(", ")),
+        (false, true) => format!("Missing or too old, needed: {}", need.join(", ")),
         (true, false) => format!("Not installed, for your settings: {}", want.join(", ")),
-        (false, false) => format!("Not installed, needed: {} · for your settings: {}", need.join(", "), want.join(", ")),
+        (false, false) => format!("Missing or too old, needed: {} · for your settings: {}", need.join(", "), want.join(", ")),
     };
     st.deps_cmd = advice::install_all(&need.iter().chain(want.iter()).cloned().collect::<Vec<_>>());
     app.set_deps_note(ss(note));

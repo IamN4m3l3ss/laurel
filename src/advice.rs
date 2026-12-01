@@ -55,6 +55,7 @@ fn package(program: &str, family: &str) -> Option<&'static str> {
         "gamescope" => ["gamescope", "gamescope", "gamescope", "gamescope"],
         "mangohud" => ["mangohud", "mangohud", "mangohud", "mangohud"],
         "make" => ["make", "make", "make", "make"],
+        "mingw-w64-headers" => ["mingw-w64-headers", "mingw-w64-x86-64-dev", "mingw64-headers", "mingw64-headers"],
         "wl-copy" => ["wl-clipboard", "wl-clipboard", "wl-clipboard", "wl-clipboard"],
         "xclip" => ["xclip", "xclip", "xclip", "xclip"],
         "llvm-lib" | "llvm-ar" => ["llvm", "llvm", "llvm", "llvm"],
@@ -99,6 +100,10 @@ pub fn missing(l: &crate::model::Laurel, b: &crate::model::Build) -> (Vec<String
             // what the runtime's own setup.sh checks for (exact for any version or fork of it)
             need.extend(setup_tools(&runtime::root(l, b)));
             need.push("meson".into());
+            // there but too old for vkd3d-proton: counted as missing (an upgrade installs it)
+            if mingw_headers_ok() == Some(false) {
+                need.push("mingw-w64-headers".into());
+            }
             if crate::backend::run_conf(l).lines().any(|x| x.trim() == "USE_SYSTEM_WINE=1") || crate::backend::conf_value(&crate::backend::run_conf(l), "PROTON").is_none() {
                 need.push("wine".into());
             }
@@ -114,7 +119,7 @@ pub fn missing(l: &crate::model::Laurel, b: &crate::model::Build) -> (Vec<String
     let absent = |mut v: Vec<String>| {
         v.dedup();
         let mut seen = vec![];
-        v.retain(|p| !seen.contains(p) && { seen.push(p.clone()); true } && !has(p));
+        v.retain(|p| !seen.contains(p) && { seen.push(p.clone()); true } && (p == "mingw-w64-headers" || !has(p)));
         v
     };
     (absent(need), absent(want))
@@ -132,6 +137,31 @@ pub fn setup_tools(root: &std::path::Path) -> Vec<String> {
             .map(String::from)
             .collect(),
     }
+}
+
+/// Whether MinGW's headers are new enough for vkd3d-proton (it uses PATHCCH_NONE, which older
+/// headers lack): one line compiled, as vkd3d-proton's build does. None without MinGW's compiler.
+/// Checked again after a minute (an upgrade while Laurel runs is seen).
+pub fn mingw_headers_ok() -> Option<bool> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<(Instant, Option<bool>)>> = Mutex::new(None);
+    if let Some((at, v)) = *LAST.lock().unwrap() {
+        if at.elapsed() < Duration::from_secs(60) {
+            return v;
+        }
+    }
+    let v = has("x86_64-w64-mingw32-gcc").then(|| {
+        let test = "#include <windows.h>\n#include <pathcch.h>\nint x = PATHCCH_NONE;\n";
+        std::process::Command::new("bash")
+            .args(["-c", r#"printf "$1" | x86_64-w64-mingw32-gcc -x c -c - -o /dev/null"#, "laurel", test])
+            .env("PATH", path())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    *LAST.lock().unwrap() = Some((Instant::now(), v));
+    v
 }
 
 /// One line that installs them all: the distribution's packages, then cargo-xwin (cargo's own).
@@ -169,6 +199,15 @@ pub fn install_all<S: AsRef<str>>(programs: &[S]) -> String {
 pub fn explain(lines: &[String]) -> Option<String> {
     let text = lines.join("\n");
     let find = |re: &str| regex::Regex::new(re).unwrap().captures(&text).map(|c| c.get(1).map(|m| m.as_str().to_string()).unwrap_or_default());
+    // vkd3d-proton with MinGW headers older than it needs
+    if text.contains("PATHCCH_NONE") && text.contains("undeclared") {
+        let how = match manager() {
+            Some((_, "arch")) => "Run `sudo pacman -Syu mingw-w64-headers mingw-w64-crt mingw-w64-gcc`".to_string(),
+            Some((cmd, f)) => format!("Upgrade them (`{cmd} {}`, from a newer release if yours has no newer one)", package("mingw-w64-headers", f).unwrap_or("mingw-w64-headers")),
+            None => "Upgrade them".to_string(),
+        };
+        return Some(format!("Your MinGW-w64 headers are too old for vkd3d-proton (they lack PATHCCH_NONE). {how}, then Set up again. Or run builds without xmem: Settings → Runtime → Windows builds run on: Proton only."));
+    }
     // a runtime's setup.sh: "install first: clang-cl flex bison"
     if let Some(list) = find(r"install first: ([^\n]+)") {
         let tools: Vec<&str> = list.split_whitespace().collect();
@@ -253,6 +292,9 @@ mod tests {
         let mem = lines("not enough free memory: 5000 MiB available");
         assert!(explain(&mem).unwrap().contains("5000 MiB"));
         assert_eq!(explain(&lines("something else went wrong")), None);
+        let old = explain(&lines("../libs/vkd3d-common/platform.c:302:76: error: ‘PATHCCH_NONE’ undeclared (first use in this function)")).unwrap();
+        assert!(old.starts_with("Your MinGW-w64 headers are too old"), "{old}");
+        assert_eq!(mingw_headers_ok().is_some(), has("x86_64-w64-mingw32-gcc"));
         let first = explain(&lines("install first: clang-cl flex bison")).unwrap();
         assert!(first.contains("clang-cl, flex, bison"), "{first}");
         if manager().is_some_and(|(_, f)| f == "arch") {
