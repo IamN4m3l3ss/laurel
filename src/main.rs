@@ -1084,7 +1084,13 @@ fn start_next(st: &mut State) {
                 Some((u, b)) => (u.to_string(), Some(b.trim_end_matches('/').to_string())),
                 None => (id.clone(), None),
             };
-            let name = url.trim_end_matches('/').trim_end_matches(".git").rsplit('/').next().unwrap_or("repo").to_string();
+            let mut name = url.trim_end_matches('/').trim_end_matches(".git").rsplit('/').next().unwrap_or("repo").to_string();
+            // the same repo again, on another branch: a folder of its own beside the first
+            if let Some(b) = &branch {
+                if l.home.join("repos").join(&name).exists() {
+                    name = format!("{name}-{}", b.replace(['/', ' '], "-"));
+                }
+            }
             let mut argv: Vec<String> = vec!["git".into(), "clone".into(), "--progress".into(), "--filter=blob:none".into()];
             if let Some(b) = branch {
                 argv.extend(["-b".into(), b]);

@@ -268,6 +268,8 @@ pub fn check_update(xmem: &Path) -> Option<(usize, Vec<String>)> {
     let up = Command::new("git").arg("-C").arg(xmem).args(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).output().ok();
     let up = up.filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     let (remote, branch) = up.split_once('/').unwrap_or(("origin", "main"));
+    // every branch of the remote (so a new one shows in Builds → Branch), then the one followed
+    let _ = Command::new("git").arg("-C").arg(xmem).args(["fetch", "-q", "--prune", remote]).status();
     let ok = Command::new("git").args(["-C"]).arg(xmem).args(["fetch", "-q", remote, branch]).status().ok()?.success();
     if !ok {
         return None;
@@ -967,6 +969,54 @@ mod conf_tests {
         let fix = |t: &str| re.replace_all(t, |c: &regex::Captures| format!("{}={}", &c[1], sh_quote(c[2].trim()))).to_string();
         assert_eq!(fix("PROTON=/s/GE-Proton Latest\nGAME=/g\n"), "PROTON='/s/GE-Proton Latest'\nGAME=/g\n");
         assert_eq!(fix("PROTON='/s/a b'\nGAME=/g\nX=a b\n"), "PROTON='/s/a b'\nGAME=/g\nX=a b\n");
+    }
+}
+
+#[cfg(test)]
+mod branch_tests {
+    use super::*;
+
+    /// A branch added on the remote shows after an update check; switching follows it (updates
+    /// then compare with it); local changes stop a switch and are kept.
+    #[test]
+    fn branches_follow_the_remote() {
+        let dir = std::env::temp_dir().join(format!("laurel-branch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let git = |cwd: &Path, args: &[&str]| {
+            let o = Command::new("git").arg("-C").arg(cwd).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"]).args(args).output().unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        let (work, origin, clone) = (dir.join("work"), dir.join("origin.git"), dir.join("clone"));
+        std::fs::create_dir_all(&work).unwrap();
+        git(&work, &["init", "-q"]);
+        std::fs::write(work.join("a"), "1").unwrap();
+        git(&work, &["add", "a"]);
+        git(&work, &["commit", "-qm", "one"]);
+        git(&dir, &["clone", "-q", "--bare", work.to_str().unwrap(), origin.to_str().unwrap()]);
+        git(&dir, &["clone", "-q", origin.to_str().unwrap(), clone.to_str().unwrap()]);
+        assert_eq!(branches(&clone).0, vec!["main".to_string()]);
+        // a new branch on the remote, with a commit
+        git(&work, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(work.join("a"), "2").unwrap();
+        git(&work, &["commit", "-qam", "two"]);
+        git(&work, &["push", "-q", origin.to_str().unwrap(), "feature"]);
+        check_update(&clone);
+        assert!(branches(&clone).0.contains(&"feature".to_string()), "{:?}", branches(&clone).0);
+        // switch: followed from then on
+        let run = |c: Cmd| Command::new(&c.argv[0]).args(&c.argv[1..]).current_dir(&c.cwd).output().unwrap();
+        assert!(run(branch_command(&clone, "feature")).status.success());
+        assert_eq!(branches(&clone).1, "feature");
+        assert_eq!(std::fs::read_to_string(clone.join("a")).unwrap(), "2");
+        std::fs::write(work.join("a"), "3").unwrap();
+        git(&work, &["commit", "-qam", "three"]);
+        git(&work, &["push", "-q", origin.to_str().unwrap(), "feature"]);
+        assert_eq!(check_update(&clone).map(|u| u.0), Some(1), "one new commit on feature");
+        // local changes: no switch, and they stay
+        std::fs::write(clone.join("a"), "mine").unwrap();
+        let o = run(branch_command(&clone, "main"));
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stdout).contains("local changes"));
+        assert_eq!(std::fs::read_to_string(clone.join("a")).unwrap(), "mine");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
