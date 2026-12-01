@@ -40,6 +40,7 @@ enum Async {
     PrefixRemoved(String, Result<(), String>),
     Notice(String),
     Sources(Vec<saves::SaveSet>),
+    MoveTo(PathBuf),
     ZroxFile(PathBuf),
 }
 
@@ -471,6 +472,7 @@ fn global_rows(st: &State) -> Vec<Opt> {
         o("g:autoupdate", "Update Laurel, xmem and repos", format!("checks GitHub at start and every 30 min; updates when idle (Laurel {})", selfupdate::current()), 0, l.cfg.auto_update, String::new(), ""),
         o("g:autobuild", "Build new repos", "as soon as they appear in repos/".into(), 0, l.cfg.auto_build, String::new(), ""),
         o("g:home", "Laurel folder", l.home.display().to_string(), 3, false, String::new(), "Open"),
+        o("g:move", "Move it", "to an empty folder, on another drive too (a link stays here)".into(), 3, false, String::new(), "Move…"),
     ]
 }
 
@@ -1140,6 +1142,7 @@ fn start_next(st: &mut State) {
         "dxc" => Some(runtime::dxc_command(l)),
         "patches" => runtime::patches_command(l, &id),
         "splitcache" => backend::split_cache_command(l),
+        "move" => Some(runtime::move_command(l, Path::new(&id))),
         "pr" => {
             // "<target>\t<owner>/<repo>\t<number>"
             let parts: Vec<&str> = id.split('\t').collect();
@@ -1568,6 +1571,12 @@ fn tick(app: &App, st: &mut State) {
                 st.leftovers = v;
             }
             Async::Notice(text) => st.flash(&text, false),
+            Async::MoveTo(p) => {
+                // Wine left running in the old place would hold it
+                backend::reap(&st.l);
+                st.enqueue("move", &p.display().to_string());
+                start_next(st);
+            }
             Async::Sources(found) => {
                 st.sources = found;
                 st.sources_looking = false;
@@ -1628,6 +1637,11 @@ fn tick(app: &App, st: &mut State) {
             changed = true;
             // a run that ended may have made pipelines (at its start, or as it went): counted again
             if st.game_state == "idle" {
+                // what the game left running in its namespace (Wine's services, its wineserver)
+                let n = backend::reap(&st.l);
+                if n > 0 {
+                    st.note(&format!("ended {n} Wine session(s) the game left running"));
+                }
                 if let Some(b) = st.build() {
                     backend::count_native(&st.l, &b, false);
                     // a start that failed at once (gamescope refusing an option, a missing file): said,
@@ -1995,6 +2009,13 @@ fn wire(app: &App, s: &S) {
                 start_next(st);
             }
             "g:pickgame" => pick(st, "Your dump of the game", true, Async::GameDir),
+            "g:move" => {
+                if st.playing() || st.busy() {
+                    st.flash("Wait until nothing runs", false);
+                } else {
+                    pick(st, "Move Laurel's folder to (an empty folder)", true, Async::MoveTo);
+                }
+            }
             "r:newprefix" => {
                 let dir = runtime::prefixes_dir(&st.l).join(format!("prefix-{}", util::stamp()));
                 if runtime::plain(&st.l) {
@@ -2671,6 +2692,11 @@ fn main() -> Result<(), slint::PlatformError> {
     // once, after an update from a version with one shared cache: each build gets its own first
     {
         let mut st = s.borrow_mut();
+        // Wine sessions earlier games left running (before Laurel ended them itself)
+        let n = backend::reap(&st.l);
+        if n > 0 {
+            st.note(&format!("ended {n} Wine session(s) earlier games left running"));
+        }
         let card = runtime::gpu(&st.l);
         let builds: Vec<String> = st.l.cfg.builds.iter().map(|b| format!("{} ({})", b.name, kind_label(runtime::kind(&st.l, b)))).collect();
         st.note(&format!("Laurel {} started · card {} · {}", selfupdate::current(), if card.is_empty() { "not chosen" } else { card }, builds.join(", ")));

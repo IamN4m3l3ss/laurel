@@ -648,7 +648,76 @@ pub fn launch(l: &Laurel, b: &Build) -> std::io::Result<(Child, PathBuf)> {
     Ok((child, log))
 }
 
+/// Wine processes a game of Laurel's left running in its namespace after it ended (a winedevice.exe
+/// and the namespace's wineserver stayed, and gamescope's reaper with them, for hours): found by the
+/// prefix in their environment (one under Laurel's folder) and a user namespace not Laurel's, and
+/// ended with `wineserver -k` inside that namespace (a wineserver outside it is another one).
+/// Never while a game runs. Returns how many sessions were ended.
+pub fn reap(l: &Laurel) -> usize {
+    if game_running() {
+        return 0;
+    }
+    let me = std::fs::read_link("/proc/self/ns/user").ok();
+    let home = std::fs::canonicalize(&l.home).unwrap_or(l.home.clone());
+    let mut done: Vec<std::path::PathBuf> = vec![];
+    let mut n = 0;
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let pid = e.file_name().to_string_lossy().to_string();
+        if !pid.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let ns = std::fs::read_link(e.path().join("ns/user")).ok();
+        if ns.is_none() || ns == me || ns.as_ref().is_some_and(|x| done.contains(x)) {
+            continue;
+        }
+        let env = std::fs::read(e.path().join("environ")).unwrap_or_default();
+        let var = |k: &str| env.split(|b| *b == 0).find_map(|kv| kv.strip_prefix(format!("{k}=").as_bytes()).map(|v| String::from_utf8_lossy(v).to_string()));
+        let (Some(prefix), Some(server)) = (var("WINEPREFIX"), var("WINESERVER").or_else(|| var("WINESERVER_BIN"))) else { continue };
+        let real = std::fs::canonicalize(&prefix).unwrap_or(prefix.clone().into());
+        if !real.starts_with(&home) {
+            continue;
+        }
+        let ok = Command::new("nsenter")
+            .args(["-t", &pid, "-U", "-m", "-n", "--preserve-credentials", "-S", "0", "-G", "0"])
+            .arg(&server)
+            .arg("-k")
+            .env("WINEPREFIX", &prefix)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        done.push(ns.unwrap());
+        if ok {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Stop: like reap, also while the game runs (it is what is being stopped).
+fn reap_running(l: &Laurel) {
+    let me = std::fs::read_link("/proc/self/ns/user").ok();
+    let home = std::fs::canonicalize(&l.home).unwrap_or(l.home.clone());
+    let out = Command::new("pgrep").args(["-f", r"(victory|whiplash-nvidia)\.exe (run|play)"]).output().ok();
+    for pid in out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default().split_whitespace() {
+        let p = std::path::Path::new("/proc").join(pid);
+        if std::fs::read_link(p.join("ns/user")).ok() == me {
+            continue;
+        }
+        let env = std::fs::read(p.join("environ")).unwrap_or_default();
+        let var = |k: &str| env.split(|b| *b == 0).find_map(|kv| kv.strip_prefix(format!("{k}=").as_bytes()).map(|v| String::from_utf8_lossy(v).to_string()));
+        if let (Some(prefix), Some(server)) = (var("WINEPREFIX"), var("WINESERVER").or_else(|| var("WINESERVER_BIN"))) {
+            if std::fs::canonicalize(&prefix).unwrap_or(prefix.clone().into()).starts_with(&home) {
+                let _ = Command::new("nsenter").args(["-t", pid, "-U", "-m", "-n", "--preserve-credentials", "-S", "0", "-G", "0"]).arg(&server).arg("-k").env("WINEPREFIX", &prefix).status();
+            }
+        }
+    }
+}
+
 pub fn stop(l: &Laurel) {
+    // the game's own wineserver is in its namespace: ended there (and leftovers with it)
+    reap_running(l);
     if runtime::plain(l) {
         runtime::nv_stop(l);
         return;
@@ -1034,6 +1103,51 @@ mod branch_tests {
         assert!(!o.status.success() && String::from_utf8_lossy(&o.stdout).contains("local changes"));
         assert_eq!(std::fs::read_to_string(clone.join("a")).unwrap(), "mine");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod reap_tests {
+    use super::*;
+
+    /// A Wine session left in a namespace of its own, its prefix under Laurel's folder: ended.
+    /// (LAUREL_WINE_TEST=1: makes a prefix with the system's Wine.)
+    #[test]
+    fn ends_wine_left_in_a_namespace() {
+        if std::env::var_os("LAUREL_WINE_TEST").is_none() {
+            return;
+        }
+        let home = std::env::temp_dir().join(format!("laurel-reap-test-{}", std::process::id()));
+        let pfx = home.join("prefixes/t");
+        std::fs::create_dir_all(&pfx).unwrap();
+        let wine = |args: &[&str]| Command::new("wine").args(args).env("WINEPREFIX", &pfx).env("WINEDEBUG", "-all").env("WINEDLLOVERRIDES", "mscoree,mshtml=d").stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
+        wine(&["wineboot", "-u"]);
+        let _ = Command::new("wineserver").arg("-w").env("WINEPREFIX", &pfx).status();
+        // as a game leaves it: Wine in a user namespace of its own
+        let mut left = Command::new("unshare")
+            .args(["-rnm", "--propagation", "private", "wine", "ping", "-n", "120", "127.0.0.1"])
+            .env("WINEPREFIX", &pfx)
+            .env("WINESERVER", "/usr/bin/wineserver")
+            .env("WINEDEBUG", "-all")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        // the Windows process itself (a shell's command line may hold the same words)
+        let alive = || Command::new("pgrep").args(["-f", r"^C:\\windows\\system32\\ping\.exe -n 120"]).status().is_ok_and(|s| s.success());
+        assert!(alive());
+        let l = Laurel { home: home.clone(), cfg: Default::default() };
+        assert!(reap(&l) >= 1);
+        for _ in 0..20 {
+            if !alive() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        assert!(!alive(), "still running");
+        let _ = left.wait();
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
 

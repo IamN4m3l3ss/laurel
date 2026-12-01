@@ -479,6 +479,58 @@ echo "FidelityFX frame generation files in place""#;
     Cmd { argv, env: vec![], cwd: l.home.clone() }
 }
 
+// ------------------------------------------------------------------------------- the folder
+/// Moves Laurel's folder to another (empty) folder, as a job. What the target can hold is checked
+/// first: links (FAT and exFAT have none: refused), and names with ':' (NTFS has none, and every
+/// Wine prefix has c: and z:): there the prefixes stay on the drive they are on, under
+/// ~/.local/share/laurel-prefixes, linked. The copy is compared with the original before the
+/// original goes; a link takes its place, so paths inside builds (Mesa's driver file, run.conf)
+/// and Laurel's own keep working.
+pub fn move_command(l: &Laurel, to: &Path) -> Cmd {
+    let keep = util::data_home().join("laurel-prefixes");
+    let body = r#"set -e
+link=$1; new=$2; keep=$3
+real=$(readlink -f "$link")
+mkdir -p "$new"
+new=$(readlink -f "$new")
+case "$new/" in "$real"/*) echo "$new is inside Laurel's folder: choose another"; exit 1 ;; esac
+if [ -n "$(ls -A "$new")" ]; then echo "$new is not empty: choose an empty folder"; exit 1; fi
+touch "$new/.laurel-test"
+if ! ln -s .laurel-test "$new/.laurel-link" 2>/dev/null; then
+  rm -f "$new/.laurel-test"; echo "$new cannot hold links (a FAT or exFAT drive): Laurel and Wine need them. Nothing was moved."; exit 1
+fi
+colon=yes; touch "$new/.laurel:test" 2>/dev/null || colon=no
+rm -f "$new/.laurel-test" "$new/.laurel-link" "$new/.laurel:test"
+need=$(du -sb "$real" | cut -f1); free=$(df -B1 --output=avail "$new" | tail -1 | tr -d ' ')
+if [ "$free" -le "$need" ]; then echo "not enough room there: $((need/1048576)) MiB needed, $((free/1048576)) MiB free. Nothing was moved."; exit 1; fi
+if [ "$colon" = no ]; then
+  # NTFS and the like: no ':' in names, and Wine's prefixes have c: and z: in them: they stay
+  echo "that drive cannot hold Wine's drive links (names with ':'): the prefixes stay where they are, linked"
+  mkdir -p "$keep"
+  find "$real" -maxdepth 5 -name system.reg -not -path '*/drive_c/*' -printf '%h
+' | while read -r p; do
+    [ -L "$p" ] && continue
+    dest="$keep/$(printf '%s' "${p#$real/}" | tr '/' '_')"
+    case "$(df --output=source "$p" | tail -1)" in "$(df --output=source "$keep" | tail -1)") mv "$p" "$dest" ;; *) cp -a "$p" "$dest"; rm -rf "$p" ;; esac
+    ln -s "$dest" "$p"; echo "prefix kept: ${p#$real/}"
+  done
+fi
+echo "copying $((need/1048576)) MiB"
+rsync -rlHt --info=progress2 "$real/" "$new/"
+rsync -rlHt "$real/" "$new/"
+if [ -n "$(rsync -rlHtn --itemize-changes "$real/" "$new/" | head -1)" ]; then echo "the copy is not the same as the original: the original is kept"; exit 1; fi
+mv "$real" "$real.moving"
+ln -sfn "$new" "$link"
+rm -rf "$real.moving"
+echo "Laurel's folder is in $new now"
+"#;
+    Cmd {
+        argv: vec!["bash".into(), "-c".into(), body.into(), "laurel".into(), l.home.display().to_string(), to.display().to_string(), keep.display().to_string()],
+        env: vec![],
+        cwd: util::home(),
+    }
+}
+
 // ------------------------------------------------------------------------------- mod menu
 /// Z-ROX's injector, as added (it puts its mod menu into the running game: nothing on disk changes).
 pub fn zrox_exe(l: &Laurel) -> PathBuf {
@@ -1181,6 +1233,54 @@ mod tests {
         assert!(ok && out.contains("removed"), "{out}");
         assert!(!pr.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Moving Laurel's folder: everything goes where names with ':' can be; on NTFS (LAUREL_NTFS_TEST
+    /// = a folder on such a drive) the prefixes stay, linked. Either way the old path is a link.
+    #[test]
+    fn moving_the_folder() {
+        let base = std::env::temp_dir().join(format!("laurel-move-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let make = |home: &Path| {
+            std::fs::create_dir_all(home.join("prefixes/p/dosdevices")).unwrap();
+            std::fs::write(home.join("prefixes/p/system.reg"), "reg").unwrap();
+            std::os::unix::fs::symlink("../drive_c", home.join("prefixes/p/dosdevices/c:")).unwrap();
+            std::fs::create_dir_all(home.join("cache")).unwrap();
+            std::fs::write(home.join("cache/a"), "cached").unwrap();
+        };
+        let run = |home: &Path, to: &Path, keep: &Path| {
+            let l = Laurel { home: home.to_path_buf(), cfg: Default::default() };
+            let mut c = move_command(&l, to);
+            c.argv[6] = keep.display().to_string();
+            let o = Command::new(&c.argv[0]).args(&c.argv[1..]).output().unwrap();
+            (o.status.success(), String::from_utf8_lossy(&o.stdout).to_string())
+        };
+        // to a Linux folder: all of it
+        let (home, to, keep) = (base.join("Laurel"), base.join("new"), base.join("keep"));
+        make(&home);
+        let (ok, out) = run(&home, &to, &keep);
+        assert!(ok, "{out}");
+        assert!(home.is_symlink() && std::fs::read_to_string(home.join("cache/a")).unwrap() == "cached");
+        assert!(to.join("prefixes/p/dosdevices/c:").is_symlink() && !to.join("prefixes/p").is_symlink());
+        // not empty: refused
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("x"), "").unwrap();
+        assert!(!run(&home, &other, &keep).0);
+        // to NTFS: the prefix stays, linked
+        if let Some(ntfs) = std::env::var_os("LAUREL_NTFS_TEST").map(PathBuf::from) {
+            let home2 = base.join("Laurel2");
+            make(&home2);
+            let to2 = ntfs.join(format!("laurel-move-test-{}", std::process::id()));
+            let (ok, out) = run(&home2, &to2, &keep);
+            assert!(ok, "{out}");
+            assert!(out.contains("prefix kept"), "{out}");
+            assert!(to2.join("prefixes/p").is_symlink());
+            assert!(home2.join("prefixes/p/dosdevices/c:").is_symlink(), "reached through the links");
+            assert_eq!(std::fs::read_to_string(home2.join("cache/a")).unwrap(), "cached");
+            let _ = std::fs::remove_dir_all(&to2);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A patch turned on is applied, turned off is taken back, and the rest of the repo is left alone.

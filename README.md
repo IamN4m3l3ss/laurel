@@ -76,6 +76,9 @@ fails says what to do about it.
 
 ## The Laurel folder
 
+Settings → Laurel → **Move…** puts it on another drive (a link stays in its place). On an NTFS drive
+the Wine prefixes stay where they are, since NTFS cannot hold their drive links.
+
 | Path | What |
 |---|---|
 | `repos/` | your builds' repos (links work too) |
