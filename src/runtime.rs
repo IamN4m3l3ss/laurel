@@ -556,6 +556,91 @@ exec bash -c "$run" zrox "$1" "$2" "$3" "$4""#
     })
 }
 
+/// Applies a patch of Laurel's in a repo (bash, used by every job that applies them). A PR's patch
+/// (pr-*.patch, its PR named on a "Laurel-PR: owner/repo#N" line) goes away once the PR is in:
+/// its changes in the repo's history (the committed tree, not just the files), or, when it no
+/// longer applies, GitHub saying it was merged. One that no longer applies otherwise is skipped,
+/// not an error: an update goes on.
+pub const APPLY_PATCH: &str = r#"
+apply_patch() {
+  local p=$1 n pr
+  n=$(basename "$1")
+  if git apply --cached --check -R "$p" 2>/dev/null; then
+    case "$n" in pr-*) echo "$n: merged, in the repo now: removed"; rm -f "$p" ;; *) echo "$n: in the repo already" ;; esac
+    return 0
+  fi
+  if git apply --check -R "$p" 2>/dev/null; then echo "$n: applied already"; return 0; fi
+  if git apply "$p" 2>/dev/null; then echo "applying $n"; return 0; fi
+  case "$n" in
+    pr-*)
+      pr=$(sed -n 's/^Laurel-PR: //p' "$p" | head -1)
+      if [ -n "$pr" ] && curl -fsS "https://api.github.com/repos/${pr%#*}/pulls/${pr#*#}" 2>/dev/null | grep -q '"merged": *true'; then
+        echo "$n: PR merged: removed"; rm -f "$p"; return 0
+      fi
+      echo "$n no longer applies (the PR or this repo moved on): skipped"; return 0 ;;
+  esac
+  echo "$n does not apply"; git apply "$p"
+}
+"#;
+
+// ------------------------------------------------------------------------------- pull requests
+/// What "Test a PR" was given, read: (owner, repo, number). A number or #number is a PR of the
+/// build's own repo (its origin on GitHub); a link names its repo.
+pub fn pr_ref(l: &Laurel, target: &str, input: &str) -> Option<(String, String, u32)> {
+    let t = input.trim().trim_start_matches('#');
+    if let Ok(n) = t.parse::<u32>() {
+        let url = if target == "xmem" {
+            model::XMEM_URL.to_string()
+        } else {
+            let src = patch_repo(l, target)?;
+            let o = Command::new("git").arg("-C").arg(&src).args(["remote", "get-url", "origin"]).output().ok()?;
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let (owner, repo) = github_repo(&url)?;
+        return Some((owner, repo, n));
+    }
+    let re = regex::Regex::new(r"github\.com[/:]([^/\s]+)/([^/\s]+)/pull/(\d+)").unwrap();
+    let c = re.captures(t)?;
+    Some((c[1].to_string(), c[2].trim_end_matches(".git").to_string(), c[3].parse().ok()?))
+}
+
+/// owner and repo of a GitHub remote (https or ssh).
+fn github_repo(url: &str) -> Option<(String, String)> {
+    let re = regex::Regex::new(r"github\.com[/:]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$").unwrap();
+    let c = re.captures(url.trim())?;
+    Some((c[1].to_string(), c[2].to_string()))
+}
+
+/// The patch file a PR becomes for a build.
+pub fn pr_file(l: &Laurel, target: &str, owner: &str, repo: &str, n: u32) -> PathBuf {
+    let own = (target == "xmem" && model::XMEM_URL.ends_with(&format!("{owner}/{repo}"))) || patch_repo(l, target).is_some_and(|src| {
+        Command::new("git").arg("-C").arg(&src).args(["remote", "get-url", "origin"]).output().ok().and_then(|o| github_repo(&String::from_utf8_lossy(&o.stdout))) == Some((owner.to_string(), repo.to_string()))
+    });
+    patch_dir(l, target).join(if own { format!("pr-{n}.patch") } else { format!("pr-{owner}-{repo}-{n}.patch") })
+}
+
+/// Downloads a PR's changes as a patch for a build and checks it applies there (else it is not
+/// kept, and the job says so). The patches job then applies it; it can be turned off or deleted
+/// under Settings → Runtime → Patches.
+pub fn pr_command(l: &Laurel, target: &str, owner: &str, repo: &str, n: u32) -> Option<Cmd> {
+    let src = patch_repo(l, target)?;
+    let file = pr_file(l, target, owner, repo, n);
+    let body = r#"set -e
+mkdir -p "$(dirname "$3")"
+echo "fetching PR #$4 of $2"
+curl -fsSL --retry 3 -o "$3.part" "https://github.com/$2/pull/$4.diff" || { echo "PR #$4 of $2 could not be fetched (does it exist?)"; rm -f "$3.part"; exit 1; }
+if git -C "$1" apply --check --reverse "$3.part" 2>/dev/null; then echo "PR #$4 is in this build already"; rm -f "$3.part"; exit 0; fi
+if ! git -C "$1" apply --check "$3.part"; then echo "PR #$4 does not apply to this build (it may be behind or ahead of it): nothing changed"; rm -f "$3.part"; exit 1; fi
+# its PR, named: once merged, the patch is removed (see apply_patch)
+{ echo "Laurel-PR: $2#$4"; cat "$3.part"; } > "$3"; rm -f "$3.part"
+echo "PR #$4 added: $(basename "$3")""#;
+    Some(Cmd {
+        argv: vec!["bash".into(), "-c".into(), body.into(), "laurel".into(), src.display().to_string(), format!("{owner}/{repo}"), file.display().to_string(), n.to_string()],
+        env: vec![],
+        cwd: l.home.clone(),
+    })
+}
+
 // ----------------------------------------------------------------------------------- patches
 /// Patch folders: "xmem" for the runtime, a build's id for that build's repo.
 pub fn patch_dir(l: &Laurel, target: &str) -> PathBuf {
@@ -639,15 +724,18 @@ pub fn patches_command(l: &Laurel, target: &str) -> Option<Cmd> {
             _ => {}
         }
     }
-    let body = r#"set -e
+    let body = format!(
+        r#"set -e
+{APPLY_PATCH}
 for p in "$@"; do
   case "$p" in
-    +*) echo "applying $(basename "${p#+}")"; git apply "${p#+}" ;;
-    -*) echo "taking back $(basename "${p#-}")"; git apply -R "${p#-}" ;;
+    +*) apply_patch "${{p#+}}" ;;
+    -*) echo "taking back $(basename "${{p#-}}")"; git apply -R "${{p#-}}" ;;
   esac
 done
-echo "patches in place""#;
-    let mut argv = vec!["bash".into(), "-c".into(), body.into(), "laurel".into()];
+echo "patches in place""#
+    );
+    let mut argv = vec!["bash".into(), "-c".into(), body, "laurel".into()];
     argv.extend(args);
     Some(Cmd { argv, env: vec![], cwd: repo })
 }
@@ -785,6 +873,9 @@ pub fn nv_command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
     // switches: VICTORY_* through `play --set` (play clears others it finds in the environment),
     // the rest (driver, Wine, layer settings) through the environment
     let mut vars = crate::backend::vars(b);
+    if crate::backend::book_auto(l, b) {
+        vars.push(("VICTORY_PIPELINE_BOOK".into(), "1".into()));
+    }
     if fsr_fg_on(b) {
         vars.push(("VICTORY_FIDELITYFX_DIR".into(), win(ffx_dir(l))));
     }
@@ -1050,6 +1141,45 @@ mod tests {
         let c = ffx_command(&l);
         assert!(Command::new(&c.argv[0]).args(&c.argv[1..]).status().unwrap().success());
         assert!(ffx_ready(&l));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A PR tested on a build: read from a number or a link; applied; removed once merged (its
+    /// change in the repo's history); one that no longer applies is skipped, not an error.
+    #[test]
+    fn pull_request_patches() {
+        let l = Laurel { home: PathBuf::from("/nonexistent"), cfg: Default::default() };
+        assert_eq!(pr_ref(&l, "xmem", "#63"), Some(("lobomfz".into(), "VIctory-xmem".into(), 63)));
+        assert_eq!(pr_ref(&l, "xmem", "https://github.com/someone/fork/pull/7/files"), Some(("someone".into(), "fork".into(), 7)));
+        assert_eq!(pr_ref(&l, "xmem", "hello"), None);
+
+        let dir = std::env::temp_dir().join(format!("laurel-pr-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap().status.success());
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("a"), "1\n").unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "-qm", "one"]);
+        let pr = dir.join("pr-5.patch");
+        std::fs::write(&pr, "Laurel-PR: o/r#5\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-1\n+2\n").unwrap();
+        let other = dir.join("pr-6.patch");
+        std::fs::write(&other, "Laurel-PR: o/r#6\n--- a/zzz\n+++ b/zzz\n@@ -1 +1 @@\n-x\n+y\n").unwrap();
+        let apply = |p: &Path| {
+            let o = Command::new("bash").args(["-c", &format!("{APPLY_PATCH}\napply_patch \"$1\""), "t", p.to_str().unwrap()]).current_dir(&dir).env("PATH", "/usr/bin:/bin").output().unwrap();
+            (o.status.success(), String::from_utf8_lossy(&o.stdout).to_string())
+        };
+        assert!(apply(&pr).0);
+        assert_eq!(std::fs::read_to_string(dir.join("a")).unwrap(), "2\n");
+        // skipped, not an error (no network here for "merged?": it is not removed)
+        let (ok, out) = apply(&other);
+        assert!(ok && out.contains("skipped"), "{out}");
+        assert!(other.exists());
+        // merged upstream: the change is in the history now; the patch goes away
+        git(&["commit", "-qam", "PR 5"]);
+        let (ok, out) = apply(&pr);
+        assert!(ok && out.contains("removed"), "{out}");
+        assert!(!pr.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

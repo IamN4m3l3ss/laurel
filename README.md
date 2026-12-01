@@ -7,7 +7,8 @@ Build, run and switch between game builds on Linux, on AMD or NVIDIA.
 ## Features
 
 - **Build menu:** add repos from GitHub or a folder, on any branch (a `/tree/<branch>` link works
-  too). They build on their own and update when new commits land on their branch.
+  too). They build on their own and update when new commits land on their branch. Test a pull
+  request on any build: its changes go on as a patch, and come off by themselves once it is merged.
 - **Quick switching:** builds share the runtime and your saves; each keeps its own shader,
   pipeline and driver caches, so switching back to a build finds everything it made before.
 - **AMD and NVIDIA:** AMD runs on a patched runtime (RADV, vkd3d-proton, Wine); NVIDIA runs on

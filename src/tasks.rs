@@ -27,6 +27,7 @@ pub fn title(mode: &str) -> &'static str {
         "xwin" => "Installing cargo-xwin",
         "ge" => "Getting GE-Proton 11-15",
         "branch" => "Switching branch",
+        "pr" => "Fetching the PR",
         "controller" => "Setting up controllers",
         "ffx" => "Getting AMD's frame generation",
         "splitcache" => "Giving every build its own cache",

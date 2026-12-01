@@ -261,7 +261,10 @@ fn opt_row(st: &mut State, d: &options::Def, b: &Build, cat: &Catalog) -> Option
     if d.id == "VICTORY_FSR_4K" && !backend::fsr4_ready(l) {
         o.kind = 3;
         o.action = ss("Set up FSR 4");
-        o.note = ss("downloads AMD's FSR 4 files");
+        // it goes into the runtime's prefix: the runtime first
+        let ready = backend::built_at(&runtime::root(l, b));
+        o.enabled = ready;
+        o.note = ss(if ready { "downloads AMD's FSR 4 files" } else { "after Set up (Status)" });
         return Some(o);
     }
     if d.id == "fg" {
@@ -316,7 +319,15 @@ fn opt_row(st: &mut State, d: &options::Def, b: &Build, cat: &Catalog) -> Option
         }
     }
     if d.id == "VICTORY_PIPELINE_BOOK" {
-        o.note = ss("slower loading; warm afterwards");
+        o.note = ss(match b.values.get(d.id).map(String::as_str) {
+            Some("1") => "on: slower loading; Warm makes what it recorded".to_string(),
+            Some(_) => "off".to_string(),
+            None if backend::book_auto(l, b) => "Auto: recording until pipelines are made ahead".to_string(),
+            None => {
+                let (_, made, book) = backend::pipelines(l, b);
+                format!("Auto: off (book {}, {made} made ahead)", util::human(book))
+            }
+        });
     }
     if d.id == "VICTORY_START_WARM" {
         o.note = ss(if o.on { "before the window opens (no stutter)" } else { "off: quick start, stutters at first" });
@@ -1129,19 +1140,40 @@ fn start_next(st: &mut State) {
         "dxc" => Some(runtime::dxc_command(l)),
         "patches" => runtime::patches_command(l, &id),
         "splitcache" => backend::split_cache_command(l),
+        "pr" => {
+            // "<target>\t<owner>/<repo>\t<number>"
+            let parts: Vec<&str> = id.split('\t').collect();
+            match parts.as_slice() {
+                [target, or, n] => or.split_once('/').and_then(|(o, r)| runtime::pr_command(l, target, o, r, n.parse().ok()?)),
+                _ => None,
+            }
+        }
         "ffx" => Some(runtime::ffx_command(l)),
         "controller" => Some(runtime::ps_xinput_command(l, id == "1")),
         "ge" => Some(runtime::ge_command()),
         "xwin" => Some(backend::Cmd { argv: vec!["cargo".into(), "install".into(), "--locked".into(), "cargo-xwin".into()], env: vec![], cwd: l.home.clone() }),
         "getxmem" => Some(backend::Cmd { argv: vec!["git".into(), "clone".into(), "--progress".into(), model::XMEM_URL.into(), l.home.join("xmem").display().to_string()], env: vec![], cwd: l.home.clone() }),
-        "pull" => l.cfg.builds.iter().find(|b| b.id == id).map(|b| backend::Cmd {
-            argv: vec![
-                "bash".into(),
-                "-c".into(),
-                r#"set -e; git fetch -q; if ! git diff --quiet; then echo "local changes: not updating"; exit 1; fi; git merge -q --ff-only @{u}; echo "xmem at $(git log -1 --format='%h %s')""#.into(),
-            ],
-            env: vec![],
-            cwd: l.source(b),
+        "pull" => l.cfg.builds.iter().find(|b| b.id == id).map(|b| {
+            // Laurel's patches come off for the update and go back on after (a merged PR's goes
+            // away); changes of someone's own stop it, as before
+            let body = format!(
+                r#"set -e
+{}
+git fetch -q
+for p in "$@"; do if git apply --check -R "$p" 2>/dev/null; then git apply -R "$p"; fi; done
+if ! git diff --quiet; then
+  echo "local changes: not updating"
+  for p in "$@"; do apply_patch "$p" >/dev/null || true; done
+  exit 1
+fi
+git merge -q --ff-only @{{u}}
+for p in "$@"; do apply_patch "$p"; done
+echo "at $(git log -1 --format='%h %s')""#,
+                runtime::APPLY_PATCH
+            );
+            let mut argv: Vec<String> = vec!["bash".into(), "-c".into(), body, "laurel".into()];
+            argv.extend(runtime::enabled_patches(l, &b.id));
+            backend::Cmd { argv, env: vec![], cwd: l.source(b) }
         }),
         _ => {
             let b = l.cfg.builds.iter().find(|b| b.id == id).cloned().or_else(|| l.current().cloned());
@@ -2234,6 +2266,23 @@ fn wire(app: &App, s: &S) {
                 }
             }
             _ => {}
+        }
+        refresh(&app, st);
+    });
+    cb!(on_build_pr, |st, app, input: SharedString| {
+        if let Some(b) = st.l.cfg.builds.get(st.sel).cloned() {
+            let target = if b.kind == "xmem" { "xmem".to_string() } else { b.id.clone() };
+            match runtime::pr_ref(&st.l, &target, &input) {
+                Some((o, r, n)) if !st.busy() && !st.playing() => {
+                    st.enqueue("pr", &format!("{target}\t{o}/{r}\t{n}"));
+                    // then applied (and the build built again when it changes code)
+                    st.enqueue("patches", &target);
+                    start_next(st);
+                    st.flash(&format!("{}: testing PR #{n} of {o}/{r}", b.name), true);
+                }
+                Some(_) => st.flash("Wait until nothing runs", false),
+                None => st.flash("A PR number (of this build's GitHub repo) or a link like github.com/owner/repo/pull/63", false),
+            }
         }
         refresh(&app, st);
     });

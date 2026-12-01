@@ -87,6 +87,16 @@ pub fn used_list(l: &Laurel, b: &Build) -> bool {
     std::fs::metadata(l.cache(b).join("pipelines/early-pipelines.txt")).is_ok_and(|m| m.len() > 0)
 }
 
+/// Record pipelines on Auto (not set): recorded until the build has a book and pipelines made
+/// ahead from it (its first runs), then not (recording slows loading).
+pub fn book_auto(l: &Laurel, b: &Build) -> bool {
+    if b.values.contains_key("VICTORY_PIPELINE_BOOK") {
+        return false;
+    }
+    let (_, made, book) = pipelines(l, b);
+    book == 0 || made == 0
+}
+
 /// (pipelines known, made ahead, book bytes). Made ahead counts only the build's own folder: a new
 /// build is not credited with another's.
 pub fn pipelines(l: &Laurel, b: &Build) -> (u64, u64, u64) {
@@ -378,6 +388,9 @@ fn pairs(l: &Laurel, b: &Build) -> Vec<String> {
     // the prefix chosen and xmem's parts turned off (run.sh exports these after its own settings)
     p.extend(runtime::xmem_part_pairs(l, b));
     p.extend(vars(b).into_iter().map(|(k, v)| format!("{k}={v}")));
+    if book_auto(l, b) {
+        p.push("VICTORY_PIPELINE_BOOK=1".into());
+    }
     // FSR frame generation: AMD's FidelityFX folder with its frame generation (the upscaler too)
     if runtime::fsr_fg_on(b) {
         p.push(format!("VICTORY_FIDELITYFX_DIR={}", win(runtime::ffx_dir(l))));
@@ -434,7 +447,9 @@ pub fn command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
         "setup" => Some(Cmd { argv: vec![x.join("setup.sh").display().to_string()], env: vec![(s("XWIN_ACCEPT_LICENSE"), s("true"))], cwd: x }),
         "update" => Some(Cmd {
             argv: script(
-                r#"set -e
+                &format!(
+                    r#"set -e
+{}
 cd "$1"
 if [ ! -d .git ]; then echo "connecting $1 to $2"; git init -q; git remote add origin "$2"; fi
 git remote set-url origin "$2"
@@ -442,9 +457,11 @@ echo "fetching xmem"
 git fetch -q origin main
 git reset -q --hard FETCH_HEAD
 shift 2
-for p in "$@"; do echo "applying $(basename "$p")"; git apply "$p"; done
+for p in "$@"; do apply_patch "$p"; done
 echo "xmem at $(git log -1 --format='%h %s')"
 XWIN_ACCEPT_LICENSE=true ./setup.sh"#,
+                    runtime::APPLY_PATCH
+                ),
                 [vec![x.display().to_string(), s(XMEM_URL)], runtime::enabled_patches(l, "xmem")].concat(),
             ),
             env: vec![],

@@ -210,6 +210,7 @@ export component App inherits Window {
     callback logs-tab(int);
     callback open-folder(string);
     callback build-branch(int);
+    callback build-pr(string);
     callback logs-copy();
     callback settings-tab-chosen(int);
     callback switch-group(int);
@@ -553,6 +554,14 @@ export component App inherits Window {
         if b-branches.length > 0: Row {
             label: "Branch"; note: "Updates follow it";
             Select { width: 300px; y: (parent.height - self.height) / 2; choices: b-branches; index: b-branch-index; enabled: !busy && !playing; chosen(i) => { build-branch(i); } }
+        }
+        Row {
+            label: "Test a PR"; note: "Its changes as a patch, on or off under Settings → Runtime";
+            HorizontalLayout {
+                spacing: 6px; width: 300px;
+                pr := Field { y: 2px; placeholder: "63, or a link to a pull request"; horizontal-stretch: 1; }
+                Btn { y: 2px; text: "Add"; enabled: pr.text != "" && !busy && !playing; clicked => { build-pr(pr.text); pr.text = ""; } }
+            }
         }
         Row { label: "Executable"; note: "Only to use one from elsewhere"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-exe; placeholder: "found in the repo"; } }
         HorizontalLayout {

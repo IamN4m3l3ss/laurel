@@ -49,9 +49,10 @@ pub const DEFS: &[Def] = &[
     Def { place: MAIN, id: "VICTORY_BVH_BUILDER", label: "Ray tracing", note: "", target: Target::Var("VICTORY_BVH_BUILDER"), kind: Kind::Toggle(Some("1"), Some("0")) },
     Def { place: MAIN, id: "hud", label: "MangoHud overlay", note: "", target: Target::Hud,
           kind: Kind::Choice(&[("Off", Some("off")), ("Minimal", Some("minimal")), ("Standard", Some("standard")), ("Detailed", Some("detailed")), ("Full", Some("full"))]) },
+    Def { place: MAIN, id: "VICTORY_PIPELINE_BOOK", label: "Record pipelines", note: "", target: Target::Var("VICTORY_PIPELINE_BOOK"),
+          kind: Kind::Choice(&[("Auto", None), ("On", Some("1")), ("Off", Some("0"))]) },
     Def { place: MAIN, id: "VICTORY_PANEL", label: "Stats panel", note: "", target: Target::Var("VICTORY_PANEL"), kind: Kind::Toggle(Some("1"), Some("0")) },
     Def { place: MAIN, id: "VICTORY_START_WARM", label: "Make pipelines first", note: "", target: Target::Var("VICTORY_START_WARM"), kind: Kind::Toggle(None, Some("0")) },
-    Def { place: "PERFORMANCE", id: "VICTORY_PIPELINE_BOOK", label: "Record pipelines", note: "Slower loading; Warm makes what it recorded ahead.", target: Target::Var("VICTORY_PIPELINE_BOOK"), kind: Kind::Toggle(Some("1"), None) },
     // ------------------------------------------------------------------- the Settings panel
     Def { place: "DISPLAY", id: "gs_size", label: "Gamescope size", note: "Its output and the game window inside it.", target: Target::GsSize, kind: Kind::Choice(SIZES) },
     Def { place: "DISPLAY", id: "gs_refresh", label: "Gamescope refresh", note: "", target: Target::GsRefresh,
