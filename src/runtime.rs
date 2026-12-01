@@ -527,8 +527,9 @@ pub fn nv_command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
     let (_, game_exe, _) = model::game_info(&game);
     let exe = l.exe(b);
     let state = l.state_dir(b);
-    let gl = l.home.join("cache/nvidia/gl");
-    let vk = l.home.join("cache/nvidia/vkd3d");
+    // the driver's caches in the build's own cache (NVIDIA's, and Mesa's for AMD without xmem)
+    let gl = l.cache(b).join("driver/gl");
+    let vk = l.cache(b).join("driver/vkd3d");
     for d in [&gl, &vk, &state, &l.cache(b), &l.saves(b)] {
         let _ = std::fs::create_dir_all(d);
     }
@@ -550,6 +551,7 @@ pub fn nv_command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
         ("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP".into(), "1".into()),
         ("VKD3D_SHADER_CACHE_PATH".into(), vk.display().to_string()),
     ];
+    env.extend(crate::backend::driver_cache(l, b).into_iter().filter(|(k, _)| k.starts_with("MESA_")));
     let runner: Vec<String> = if umu() {
         env.push(("PROTONPATH".into(), proton.display().to_string()));
         env.push(("WINEPREFIX".into(), prefix.display().to_string()));

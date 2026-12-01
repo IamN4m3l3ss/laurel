@@ -8,8 +8,8 @@ Build, run and switch between game builds on Linux, on AMD or NVIDIA.
 
 - **Build menu:** add repos from GitHub or a folder. They build on their own and update when new
   commits land.
-- **Quick switching:** every build shares one runtime and one shader and pipeline cache, so a new
-  build starts in seconds.
+- **Quick switching:** builds share the runtime and your saves; each keeps its own shader,
+  pipeline and driver caches, so switching back to a build finds everything it made before.
 - **AMD and NVIDIA:** AMD runs on a patched runtime (RADV, vkd3d-proton, Wine); NVIDIA runs on
   Proton through umu-run. Laurel asks once, at the first start.
 - **Runtime per build:** each build runs on what it brings. One with its own Linux runtime and
@@ -73,6 +73,7 @@ gamescope, MangoHud and zenity are optional.
 | `repos/` | your builds' repos (links work too) |
 | `saves/`, `backups/` | your saves, shared by every build, and zips of them |
 | `presets/` | your presets, one file each |
+| `cache/<build>/` | a build's translated shaders, pipelines and driver caches |
 | `patches/xmem/`, `patches/<build>/` | patches for the runtime or a build, each one on or off |
 | `prefixes/` | prefixes made from the Runtime panel |
 | `deps/` | the shader compiler for NVIDIA builds |

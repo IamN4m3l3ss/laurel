@@ -140,18 +140,24 @@ impl Laurel {
         l
     }
 
-    /// The shared cache used to be xmem's local/cache, inside the runtime's source tree; builds
-    /// whose asset policy has no exception for local/ refuse it. Moved once, so nothing is translated again.
+    /// The cache used to be xmem's local/cache, inside the runtime's source tree; builds whose asset
+    /// policy has no exception for local/ refuse it. Moved once (to the shared cache of earlier
+    /// versions, which the split job then gives to the builds), so nothing is translated again.
     fn move_old_cache(&self) {
-        let new = self.home.join("cache").join(SHARED_CACHE);
-        if new.exists() {
+        let shared = self.home.join("cache").join(SHARED_CACHE);
+        if shared.exists() || self.cfg.builds.iter().any(|b| self.home.join("cache").join(&b.id).exists()) {
             return;
         }
         let old = self.xmem().join("local/cache");
-        let has = std::fs::read_dir(&old).map(|mut r| r.next().is_some()).unwrap_or(false);
-        if !(has && std::fs::rename(&old, &new).is_ok()) {
-            let _ = std::fs::create_dir_all(&new);
+        if std::fs::read_dir(&old).map(|mut r| r.next().is_some()).unwrap_or(false) {
+            let _ = std::fs::rename(&old, &shared);
         }
+    }
+
+    /// The shared cache of earlier versions, until the split job has given it to the builds.
+    pub fn shared_cache(&self) -> Option<PathBuf> {
+        let p = self.home.join("cache").join(SHARED_CACHE);
+        p.is_dir().then_some(p)
     }
 
     pub fn save(&self) {
@@ -196,8 +202,15 @@ impl Laurel {
     /// One cache for every build: translations are keyed by the translator's own build and made
     /// pipelines by its fingerprint, so builds share what they can and keep apart what they cannot.
     /// Outside the xmem checkout: a build refuses game-derived data inside any VIctory source tree.
-    pub fn cache(&self, _b: &Build) -> PathBuf {
-        self.home.join("cache").join(SHARED_CACHE)
+    /// The build's own shader and pipeline cache (VICTORY_CACHE_DIR): translations, the pipeline book
+    /// and the pipelines made ahead are its own, not another build's. Until the shared cache of
+    /// earlier versions is split (a job at start), a build without its own still uses that.
+    pub fn cache(&self, b: &Build) -> PathBuf {
+        let own = self.home.join("cache").join(&b.id);
+        match self.shared_cache() {
+            Some(shared) if !own.exists() => shared,
+            _ => own,
+        }
     }
 
     pub fn source(&self, b: &Build) -> PathBuf {

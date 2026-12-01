@@ -72,6 +72,12 @@ pub fn find(l: &Laurel) -> Vec<Leftover> {
     let runs = older(files(&x.join("local/run"), |n| n.ends_with(".log")), 5);
     push(&mut out, "xmem: old run.sh logs", format!("{} logs in local/run older than the newest 5", runs.len()), runs);
 
+    // the driver's caches run.sh keeps in xmem's local/: each build has its own (in its cache) since
+    // the shared cache was split, so these are no longer read
+    if l.shared_cache().is_none() {
+        let old: Vec<PathBuf> = ["mesa-cache", "vkd3d-cache"].iter().map(|d| x.join("local").join(d)).filter(|p| p.is_dir()).collect();
+        push(&mut out, "xmem: driver caches no longer used", "each build keeps its own now".into(), old);
+    }
     out.retain(|o| o.size > 0 || o.paths.iter().any(|p| p.is_file()));
     out
 }

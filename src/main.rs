@@ -870,6 +870,7 @@ fn start_next(st: &mut State) {
         "prefix" => Some(runtime::prefix_command(l, Path::new(&id))),
         "dxc" => Some(runtime::dxc_command(l)),
         "patches" => runtime::patches_command(l, &id),
+        "splitcache" => backend::split_cache_command(l),
         "getxmem" => Some(backend::Cmd { argv: vec!["git".into(), "clone".into(), "--progress".into(), model::XMEM_URL.into(), l.home.join("xmem").display().to_string()], env: vec![], cwd: l.home.clone() }),
         "pull" => l.cfg.builds.iter().find(|b| b.id == id).map(|b| backend::Cmd {
             argv: vec![
@@ -967,6 +968,13 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
                     st.l.cfg.prefix = if Path::new(&id) == st.l.xmem().join("local/prefix") { String::new() } else { id.clone() };
                     st.l.save();
                 }
+            }
+            "splitcache" => {
+                // pipelines made ahead, counted again in each build's own cache
+                for b in st.l.cfg.builds.clone() {
+                    backend::count_native(&st.l, &b, false);
+                }
+                st.flash("Every build has its own shader and pipeline cache now", true);
             }
             "patches" => {
                 // the patched repo is built again
@@ -2100,6 +2108,14 @@ fn main() -> Result<(), slint::PlatformError> {
     wire(&app, &s);
     refresh(&app, &mut s.borrow_mut());
     ask_gpu(&app, &s.borrow(), false);
+    // once, after an update from a version with one shared cache: each build gets its own first
+    {
+        let mut st = s.borrow_mut();
+        if st.l.shared_cache().is_some() {
+            st.queue.push_front(("splitcache".into(), String::new()));
+            start_next(&mut st);
+        }
+    }
     let timer = slint::Timer::default();
     {
         let s = s.clone();

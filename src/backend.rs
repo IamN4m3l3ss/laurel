@@ -3,7 +3,7 @@
 //!
 //! Every build runs through the runtime's run.sh (its patched RADV, vkd3d-proton, Wine and patched
 //! wineserver). run.sh takes another victory.exe through EXE=, and VAR=value arguments after the mode
-//! override its own settings: every build gets Laurel's saves folder and shared cache, both outside xmem.
+//! override its own settings: every build gets Laurel's saves folder and a cache of its own, both outside xmem.
 use crate::model::{self, Build, Laurel, XMEM_URL};
 use crate::runtime;
 use crate::util::{self, read, win};
@@ -68,7 +68,7 @@ pub fn native_dir(l: &Laurel, b: &Build) -> Option<PathBuf> {
 }
 
 /// The native pipelines folder this build made: its name holds a fingerprint of the build's translator
-/// and the driver, so every build (and driver) has its own beside the others in the shared cache.
+/// and the driver, so a build (and driver) has its own (in the build's cache).
 fn own_native_dir(l: &Laurel, b: &Build) -> Option<PathBuf> {
     let name = meta(l, b)["native_dir"].as_str()?.to_string();
     let d = l.cache(b).join("pipelines").join(name);
@@ -87,7 +87,13 @@ pub fn pipelines(l: &Laurel, b: &Build) -> (u64, u64, u64) {
 /// Counts the build's own folder; `just_ran`: the build has just made pipelines, so the newest folder
 /// is its own (how a build's folder is first found).
 pub fn count_native(l: &Laurel, b: &Build, just_ran: bool) {
-    let Some(d) = own_native_dir(l, b).or_else(|| if just_ran { native_dir(l, b) } else { None }) else { return };
+    let Some(d) = own_native_dir(l, b).or_else(|| if just_ran { native_dir(l, b) } else { None }) else {
+        // a folder named that is not in the build's cache (another build's, from when they shared one)
+        if !meta(l, b)["native_dir"].is_null() {
+            set_meta(l, b, &[("native_dir", Value::Null), ("pipelines_on_disk", json!(0))]);
+        }
+        return;
+    };
     let mut n = 0u64;
     for sub in std::fs::read_dir(&d).into_iter().flatten().flatten() {
         n += std::fs::read_dir(sub.path()).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".pso")).count() as u64;
@@ -288,11 +294,27 @@ pub fn vars(b: &Build) -> Vec<(String, String)> {
 fn pairs(l: &Laurel, b: &Build) -> Vec<String> {
     // first, so a VICTORY_CACHE_DIR among the build's own values still wins
     let mut p = vec![format!("VICTORY_CACHE_DIR={}", win(l.cache(b)))];
+    p.extend(driver_cache(l, b).into_iter().map(|(k, v)| format!("{k}={v}")));
     // the prefix chosen and xmem's parts turned off (run.sh exports these after its own settings)
     p.extend(runtime::xmem_part_pairs(l, b));
     p.extend(vars(b).into_iter().map(|(k, v)| format!("{k}={v}")));
     p.push(format!("VICTORY_DATA_DIR={}", win(l.saves(b))));
     p
+}
+
+/// The driver's caches of compiled shaders, in the build's cache beside its own: run.sh would put
+/// Mesa's and vkd3d-proton's in xmem's local/ for every build, where Mesa's 1 GB cap made builds
+/// push each other's out (compiled again on the next loading screen).
+pub fn driver_cache(l: &Laurel, b: &Build) -> Vec<(String, String)> {
+    let d = l.cache(b).join("driver");
+    for sub in ["mesa", "vkd3d"] {
+        let _ = std::fs::create_dir_all(d.join(sub));
+    }
+    vec![
+        ("MESA_SHADER_CACHE_DIR".into(), d.join("mesa").display().to_string()),
+        ("MESA_SHADER_CACHE_MAX_SIZE".into(), "8G".into()),
+        ("VKD3D_SHADER_CACHE_PATH".into(), d.join("vkd3d").display().to_string()),
+    ]
 }
 
 /// lsfg-vk set up by environment, when frame generation is on (a Vulkan layer: any card).
@@ -583,6 +605,48 @@ pub struct CheckRow {
     pub action: String,
 }
 
+/// Gives the shared cache of earlier versions to the builds that used it, each its own: the build
+/// played last takes it (a rename), the others get a copy that shares its blocks (reflinks: no
+/// space); where the filesystem cannot share blocks, they start with an empty one instead of a full
+/// copy. Builds that never ran start empty.
+pub fn split_cache_command(l: &Laurel) -> Option<Cmd> {
+    l.shared_cache()?;
+    let last_played = |b: &Build| {
+        let logs = std::fs::read_dir(l.logs(b)).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("run-")).map(|e| util::mtime(e.path())).fold(0.0, f64::max);
+        meta(l, b)["last_played"].as_f64().unwrap_or(0.0).max(logs)
+    };
+    let mut played: Vec<(f64, String)> = l.cfg.builds.iter().map(|b| (last_played(b), b.id.clone())).filter(|(t, _)| *t > 0.0).collect();
+    played.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    let mut ids: Vec<String> = played.into_iter().map(|(_, id)| id).collect();
+    if ids.is_empty() {
+        ids.push(l.current().map(|b| b.id.clone()).unwrap_or_else(|| "xmem".into()));
+    }
+    let last = ids.pop().unwrap();
+    let body = r#"set -e
+cd "$1"; last="$2"; shift 2
+for id in "$@"; do
+  [ -e "$id" ] && continue
+  echo "$id: a copy of the shared cache (its blocks are shared: no extra space)"
+  if cp -a --reflink=always shared "$id.part" 2>/dev/null; then mv "$id.part" "$id"
+  else rm -rf "$id.part"; echo "$id: this filesystem cannot share blocks, so it starts with an empty cache"; fi
+done
+if [ -e "$last" ]; then mv shared shared.old; echo "$last has a cache already: the shared one is kept as shared.old (Clean up)"
+else mv shared "$last"; echo "$last: the shared cache, as it was"; fi
+# the driver's compiled shaders were in xmem's local/ for every build: each that ran gets them
+for id in "$last" "$@"; do
+  for pair in mesa-cache:mesa vkd3d-cache:vkd3d; do
+    from="$XMEM_LOCAL/${pair%%:*}"; to="$id/driver/${pair##*:}"
+    [ -d "$from" ] && [ -d "$id" ] && [ ! -e "$to" ] || continue
+    mkdir -p "$id/driver"
+    cp -a --reflink=always "$from" "$to" 2>/dev/null && echo "$id: the driver's compiled shaders (${pair##*:})" || rm -rf "$to"
+  done
+done
+echo "every build has a cache of its own now""#;
+    let mut argv = vec!["bash".into(), "-c".into(), body.into(), "laurel".into(), l.home.join("cache").display().to_string(), last];
+    argv.extend(ids);
+    Some(Cmd { argv, env: vec![("XMEM_LOCAL".into(), l.xmem().join("local").display().to_string())], cwd: l.home.clone() })
+}
+
 pub fn checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
     let kind = runtime::kind(l, b);
     if kind == runtime::Kind::Plain {
@@ -664,11 +728,11 @@ fn game_and_build(l: &Laurel, b: &Build, out: &mut Vec<CheckRow>) {
     };
     out.push(row("build", have, "Build", detail, if have { "Rebuild" } else { "Build" }));
     let sh = have && shaders_ready(l, b);
-    let shared = std::fs::read_dir(l.cache(b).join("shaders")).map(|mut r| r.next().is_some()).unwrap_or(false);
+    let earlier = std::fs::read_dir(l.cache(b).join("shaders")).map(|mut r| r.next().is_some()).unwrap_or(false);
     let (ok, detail) = if sh {
         (true, "all translated for this build".to_string())
-    } else if shared {
-        (true, "shared cache: what this build's translator has not met is translated as you play".to_string())
+    } else if earlier {
+        (true, "from earlier runs of this build: what is new is translated as you play".to_string())
     } else {
         (false, "nothing translated yet: the first run stutters".to_string())
     };
@@ -721,5 +785,57 @@ mod conf_tests {
         let fix = |t: &str| re.replace_all(t, |c: &regex::Captures| format!("{}={}", &c[1], sh_quote(c[2].trim()))).to_string();
         assert_eq!(fix("PROTON=/s/GE-Proton Latest\nGAME=/g\n"), "PROTON='/s/GE-Proton Latest'\nGAME=/g\n");
         assert_eq!(fix("PROTON='/s/a b'\nGAME=/g\nX=a b\n"), "PROTON='/s/a b'\nGAME=/g\nX=a b\n");
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    /// The shared cache of earlier versions: the build played last takes it, one played before gets a
+    /// copy (or, where blocks cannot be shared, an empty one), one never played starts empty and is
+    /// not credited with the others' pipelines.
+    #[test]
+    fn shared_cache_is_split_by_build() {
+        let dir = std::env::temp_dir().join(format!("laurel-split-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let native = dir.join("cache/shared/pipelines/native-1-abc/ab");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::write(native.join("k.pso"), [0u8; 100]).unwrap();
+        std::fs::write(dir.join("cache/shared/pipelines/known-pipelines.bin"), [1u8; 10]).unwrap();
+        let mut l = Laurel { home: dir.clone(), cfg: Default::default() };
+        for (id, played) in [("old", Some(1.0)), ("last", Some(2.0)), ("new", None)] {
+            l.cfg.builds.push(Build { id: id.into(), name: id.into(), ..Default::default() });
+            let b = l.cfg.builds.last().unwrap().clone();
+            if let Some(t) = played {
+                set_meta(&l, &b, &[("last_played", json!(t)), ("native_dir", json!("native-1-abc")), ("pipelines_on_disk", json!(1))]);
+            }
+        }
+        // until it is split, every build uses the shared one
+        assert_eq!(l.cache(&l.cfg.builds[2]), dir.join("cache/shared"));
+        let c = split_cache_command(&l).unwrap();
+        assert_eq!(c.argv[5], "last");
+        assert!(Command::new(&c.argv[0]).args(&c.argv[1..]).current_dir(&c.cwd).status().unwrap().success());
+        assert!(l.shared_cache().is_none());
+        let (old, last, new) = (&l.cfg.builds[0], &l.cfg.builds[1], &l.cfg.builds[2]);
+        assert_eq!(l.cache(last), dir.join("cache/last"));
+        assert!(dir.join("cache/last/pipelines/known-pipelines.bin").exists());
+        assert_eq!(pipelines(&l, last).1, 1);
+        // a copy where the filesystem shares blocks, else nothing (it starts empty)
+        assert_eq!(dir.join("cache/old").exists(), dir.join("cache/old/pipelines/native-1-abc/ab/k.pso").exists());
+        let _ = old;
+        assert_eq!(pipelines(&l, new), (0, 0, 0));
+        // a never-played build credited with the shared folder before is cleared
+        set_meta(&l, new, &[("native_dir", json!("native-1-abc")), ("pipelines_on_disk", json!(5))]);
+        count_native(&l, new, false);
+        assert!(meta(&l, new)["native_dir"].is_null());
+        count_native(&l, last, false);
+        assert_eq!(meta(&l, last)["pipelines_on_disk"], json!(1));
+        assert!(split_cache_command(&l).is_none(), "once");
+        // the driver's caches are the build's own too
+        let env: Vec<String> = pairs(&l, last);
+        assert!(env.contains(&format!("MESA_SHADER_CACHE_DIR={}", dir.join("cache/last/driver/mesa").display())));
+        assert!(env.iter().any(|p| p == "MESA_SHADER_CACHE_MAX_SIZE=8G"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
