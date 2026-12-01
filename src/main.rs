@@ -571,20 +571,36 @@ fn refresh(app: &App, st: &mut State) {
     app.set_profile_index(visible.iter().position(|x| x.id == b.id).unwrap_or(0) as i32);
     st.visible = visible.iter().map(|x| x.id.clone()).collect();
     let l = &st.l;
-    let mut list = presets::builtin();
-    list.extend(presets::from_play_ps1(&l.source(&b), &b.name, backend::fsr4_ready(l)));
-    list.extend(presets::from_bat_presets(&l.source(&b), &b.name));
+    // the build's own presets (its play.ps1, presets/*.bat), then yours
+    let mut list = presets::from_play_ps1(&l.source(&b), backend::fsr4_ready(l));
+    list.extend(presets::from_bat_presets(&l.source(&b)));
     list.extend(presets::own(&l.home.join("presets")));
-    let label = presets::label(&b, &list);
-    let mut names: Vec<SharedString> = vec![];
-    st.preset_offset = 0;
-    if !list.iter().any(|p| p.name == label) {
-        names.push(ss(&label));
-        st.preset_offset = 1;
+    // a preset saved under its old name ("<build>: as its authors play") is the same one renamed
+    if let Some(new) = presets::renamed(&b.name, &b.preset).filter(|n| !list.iter().any(|p| p.name == b.preset) && list.iter().any(|p| &p.name == n)) {
+        if let Some(x) = st.l.cfg.builds.iter_mut().find(|x| x.id == b.id) {
+            x.preset = new;
+        }
+        st.l.save();
+        return refresh(app, st);
     }
-    names.extend(list.iter().map(|p| ss(&p.name)));
+    let label = presets::label(&b, &list);
+    let mut names: Vec<SharedString> = list.iter().map(|p| ss(&p.name)).collect();
+    // the chosen one, changed since: marked on its own entry (choosing it again puts it back);
+    // none chosen: "Custom" first
+    let index = match list.iter().position(|p| p.name == b.preset) {
+        Some(i) => {
+            names[i] = ss(&label);
+            st.preset_offset = 0;
+            i as i32
+        }
+        None => {
+            names.insert(0, ss("Custom"));
+            st.preset_offset = 1;
+            0
+        }
+    };
     app.set_presets(model(names));
-    app.set_preset_index(if st.preset_offset == 1 { 0 } else { list.iter().position(|p| p.name == label).unwrap_or(0) as i32 });
+    app.set_preset_index(index);
     app.set_preset_custom(list.iter().any(|p| p.name == b.preset && p.origin == presets::Origin::Own));
     st.preset_list = list;
     // banner
@@ -2009,7 +2025,7 @@ fn main() -> Result<(), slint::PlatformError> {
     // laurel --presets <repo>: the presets a repo's scripts/play.ps1 gives (to check the parser)
     if args.get(1).map(String::as_str) == Some("--presets") {
         let repo = PathBuf::from(args.get(2).cloned().unwrap_or_default());
-        for p in presets::from_play_ps1(&repo, "repo", true).into_iter().chain(presets::from_bat_presets(&repo, "repo")) {
+        for p in presets::from_play_ps1(&repo, true).into_iter().chain(presets::from_bat_presets(&repo)) {
             println!("{}\t{}", p.name, p.values.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" "));
         }
         return Ok(());

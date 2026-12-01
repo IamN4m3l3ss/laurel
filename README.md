@@ -21,7 +21,7 @@ Build, run and switch between game builds on Linux, on AMD or NVIDIA.
   changing back. See every prefix with its size and Wine, and delete the ones you no longer need.
 - **Switch manager:** every switch a build reads, grouped by area, with the description from the
   build's own code. A new build brings its own; your notes stay with the switch.
-- **Presets:** built-in ones, the settings a repo's own launch script uses, and your own.
+- **Presets:** each build's own (from its launch scripts and preset files) and your own.
 - **Saves:** one set shared by every build, with import, backup, export and restore.
 - **Live theming:** follows your Qt colour scheme through qtengine, so matugen and caelestia
   wallpaper colours apply, and changes with your wallpaper.

@@ -30,30 +30,6 @@ pub enum Origin {
 /// Switches that make the game work rather than choose how it looks: kept unless a preset sets them.
 pub const KEEP: &[&str] = &["VICTORY_NATIVE_COMPUTE", "VICTORY_NATIVE_COMPUTE_ONLY", "VICTORY_NATIVE_GRAPHICS", "VICTORY_PAGES", "VICTORY_PIPELINE_BOOK"];
 
-fn p(name: &str, desc: &str, console: &str, values: &[(&str, &str)]) -> Preset {
-    Preset {
-        name: name.into(),
-        desc: desc.into(),
-        console: console.into(),
-        values: values.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
-        extra: String::new(),
-        origin: Origin::Builtin,
-    }
-}
-
-pub fn builtin() -> Vec<Preset> {
-    vec![
-        p("Repo defaults", "What the build's own launcher does: no switches of ours.", "series-x", &[]),
-        p("xmem measured", "What xmem's README measured: Series X, 1080p, no ray tracing.", "series-x",
-          &[("VICTORY_OUTPUT", "1920x1080"), ("VICTORY_BVH_BUILDER", "0")]),
-        p("Performance", "Series S at 1080p, no ray tracing, no stats panel.", "series-s",
-          &[("VICTORY_OUTPUT", "1920x1080"), ("VICTORY_BVH_BUILDER", "0"), ("VICTORY_PANEL", "0")]),
-        p("Quality", "Series X at 1440p with ray tracing.", "series-x",
-          &[("VICTORY_OUTPUT", "2560x1440"), ("VICTORY_BVH_BUILDER", "1")]),
-        p("Debugging", "Device-lost data, a fuller log and the stats panel.", "series-x",
-          &[("VICTORY_D3D12_DRED", "light"), ("VICTORY_LOG", "info"), ("VICTORY_PANEL", "1")]),
-    ]
-}
 
 /// The presets a repo's scripts/play.ps1 describes: its base settings with its normal and -Safe
 /// branches, and -RayTracing.
@@ -127,7 +103,7 @@ fn branch(text: &str, cond: &str) -> (BTreeMap<String, String>, BTreeMap<String,
 /// The presets a repo keeps as Windows batch files (presets/*.bat, *.cmd): each a list of
 /// `set "VICTORY_X=value"` lines, named in its REM header ("PRESET 4: Safe Mode …"). Values with a
 /// %VAR% in them are the script's own paths (game, cache, saves): Laurel sets those itself.
-pub fn from_bat_presets(src: &Path, build_name: &str) -> Vec<Preset> {
+pub fn from_bat_presets(src: &Path) -> Vec<Preset> {
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(src.join("presets"))
         .into_iter()
         .flatten()
@@ -136,10 +112,10 @@ pub fn from_bat_presets(src: &Path, build_name: &str) -> Vec<Preset> {
         .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("bat") || x.eq_ignore_ascii_case("cmd")))
         .collect();
     files.sort();
-    files.iter().filter_map(|f| parse_bat(&read(f), f.file_stem()?.to_string_lossy().as_ref(), build_name)).collect()
+    files.iter().filter_map(|f| parse_bat(&read(f), f.file_stem()?.to_string_lossy().as_ref())).collect()
 }
 
-fn parse_bat(text: &str, stem: &str, build_name: &str) -> Option<Preset> {
+fn parse_bat(text: &str, stem: &str) -> Option<Preset> {
     let set = regex::Regex::new(r#"(?i)^\s*set\s+"(VICTORY_[A-Z0-9_]+)=([^"]*)""#).unwrap();
     let mut values = BTreeMap::new();
     let (mut title, mut desc) = (String::new(), vec![]);
@@ -166,7 +142,7 @@ fn parse_bat(text: &str, stem: &str, build_name: &str) -> Option<Preset> {
     // "4_Safe_Mode_8GB_12GB_VRAM" when there is no header
     let name = if title.is_empty() { stem.trim_start_matches(|c: char| c.is_ascii_digit() || c == '_').replace('_', " ") } else { title };
     Some(Preset {
-        name: format!("{build_name}: {name}"),
+        name,
         desc: if desc.is_empty() { format!("from {stem}.bat") } else { desc.join(" ") },
         console: String::new(),
         values,
@@ -177,11 +153,11 @@ fn parse_bat(text: &str, stem: &str, build_name: &str) -> Option<Preset> {
 
 /// The presets a repo's scripts/play.ps1 describes: its base settings with its normal and -Safe
 /// sides, -RayTracing and -S70 (which needs FSR 4, set up by Laurel's "Set up FSR 4").
-pub fn from_play_ps1(src: &Path, build_name: &str, fsr4: bool) -> Vec<Preset> {
-    parse_play_ps1(&read(src.join("scripts/play.ps1")), build_name, fsr4)
+pub fn from_play_ps1(src: &Path, fsr4: bool) -> Vec<Preset> {
+    parse_play_ps1(&read(src.join("scripts/play.ps1")), fsr4)
 }
 
-fn parse_play_ps1(text: &str, build_name: &str, fsr4: bool) -> Vec<Preset> {
+fn parse_play_ps1(text: &str, fsr4: bool) -> Vec<Preset> {
     let text = text.replace('\r', "");
     let mut base = BTreeMap::new();
     if let Some(start) = text.find("$settings = @{") {
@@ -219,22 +195,22 @@ fn parse_play_ps1(text: &str, build_name: &str, fsr4: bool) -> Vec<Preset> {
     let (s70, _) = branch(&text, "S70");
     let mut normal_set = base.clone();
     normal_set.extend(normal);
-    let mut out = vec![preset(format!("{build_name}: as its authors play"), "The settings of the repo's scripts/play.ps1.", normal_set.clone())];
+    let mut out = vec![preset("As its authors play".into(), "The settings of the repo's scripts/play.ps1.", normal_set.clone())];
     if !safe.is_empty() {
         let mut s = base.clone();
         s.extend(safe);
-        out.push(preset(format!("{build_name}: safe"), "play.ps1 -Safe: without its newest, faster ways (try it when something breaks).", s));
+        out.push(preset("Safe".into(), "play.ps1 -Safe: without its newest, faster ways (try it when something breaks).", s));
     }
     if !rt.is_empty() {
         let mut s = normal_set.clone();
         s.extend(rt);
-        out.push(preset(format!("{build_name}: ray tracing"), "play.ps1 -RayTracing.", s));
+        out.push(preset("Ray tracing".into(), "play.ps1 -RayTracing.", s));
     }
     if !s70.is_empty() {
         let mut s = normal_set;
         s.extend(s70);
         // its FidelityFX folder is the runtime's FSR 4 files: without them the preset says so
-        let name = if fsr4 { format!("{build_name}: S70") } else { format!("{build_name}: S70 (set up FSR 4 first)") };
+        let name = if fsr4 { "S70".to_string() } else { "S70 (set up FSR 4 first)".to_string() };
         out.push(preset(name, "play.ps1 -S70: 1440p output, FSR 4 at 0.6667 scale, frame generation, info panel.", s));
     }
     out
@@ -294,6 +270,14 @@ pub fn apply(b: &mut Build, p: &Preset, catalog: &BTreeMap<String, crate::model:
     b.preset = p.name.clone();
     b.preset_sig = signature(b);
     skipped
+}
+
+/// Presets saved by name before 0.4.2, when a build's own were named "<build>: as its authors play":
+/// the same preset under its name now ("As its authors play").
+pub fn renamed(build_name: &str, preset: &str) -> Option<String> {
+    let rest = preset.strip_prefix(&format!("{build_name}: "))?;
+    let mut c = rest.chars();
+    Some(c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default())
 }
 
 pub fn label(b: &Build, all: &[Preset]) -> String {
@@ -356,20 +340,20 @@ if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 
     #[test]
     fn victory_proton_play_ps1() {
-        let ps = parse_play_ps1(PROTON, "p", true);
+        let ps = parse_play_ps1(PROTON, true);
         assert_eq!(ps.len(), 4);
         let base = [("TEXTURE_NO_WAIT", "1"), ("PIPELINE_WAIT_MS", "30"), ("FRAME_INTERVAL_MS", "16.667"), ("D3D12_DRED", "light")];
-        let normal = get(&ps, "as its authors play");
+        let normal = get(&ps, "As its authors play");
         has(normal, &base);
         has(normal, &[("CARD_STEPS_LEARN", "1"), ("THIN", "1"), ("JOIN_PARTS", "8"), ("UPLOAD_AHEAD", "1")]);
         lacks(normal, &["UNDER_WIDE", "OUTPUT"]);
-        let safe = get(&ps, ": safe");
+        let safe = get(&ps, "Safe");
         has(safe, &base);
         has(safe, &[("UNDER_WIDE", "0"), ("LAND_ECHO", "0")]);
         lacks(safe, &["CARD_STEPS_LEARN", "THIN"]);
-        let rt = get(&ps, "ray tracing");
+        let rt = get(&ps, "Ray tracing");
         has(rt, &[("CARD_STEPS_LEARN", "1"), ("THIN", "1"), ("BVH_BUILDER", "1")]);
-        let s70 = get(&ps, ": S70");
+        let s70 = get(&ps, "S70");
         has(s70, &[("CARD_STEPS_LEARN", "1"), ("THIN", "1")]);
         has(s70, &[("OUTPUT", "2560x1440"), ("UPSCALER", "7"), ("FFX_SCALE", "0.6667"), ("FIDELITYFX_FRAMEGEN", "1"), ("AMBIENT_REFLECT", "1"), ("CARD_BUFFERS_MIN_KB", "64"), ("PANEL", "1")]);
         lacks(s70, &["FIDELITYFX_DIR"]);
@@ -377,14 +361,14 @@ if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 
     #[test]
     fn s70_says_when_fsr4_is_missing() {
-        let ps = parse_play_ps1(PROTON, "p", false);
-        assert!(ps.iter().any(|p| p.name == "p: S70 (set up FSR 4 first)"));
+        let ps = parse_play_ps1(PROTON, false);
+        assert!(ps.iter().any(|p| p.name == "S70 (set up FSR 4 first)"));
     }
 
     #[test]
     fn comments_with_apostrophes_and_values() {
         let text = "$settings = @{\n    VICTORY_A = '1'\n    # the title's cap; -More @{VICTORY_B='1'}: on\n    VICTORY_B = '0'\n}\nif ($Safe) { $settings.VICTORY_A = '0' }\n";
-        let out = parse_play_ps1(text, "b", true);
+        let out = parse_play_ps1(text, true);
         assert_eq!(out[0].values["VICTORY_B"], "0");
         assert_eq!(out[1].values["VICTORY_A"], "0");
     }
@@ -392,21 +376,28 @@ if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
     #[test]
     fn switches_on_unless_safe() {
         let text = "$settings = @{ VICTORY_A = '1' }\nif (-not $Safe) {\n    if (-not $NoFast) { $Fast = $true }\n}\nif ($Fast) { $settings.VICTORY_FAST = '1' }\nif ($Safe) { $settings.VICTORY_A = '0' }\n";
-        let out = parse_play_ps1(text, "b", true);
+        let out = parse_play_ps1(text, true);
         assert_eq!(out[0].values.get("VICTORY_FAST").map(String::as_str), Some("1"));
         assert!(!out[1].values.contains_key("VICTORY_FAST"), "safe leaves it out");
     }
 
     #[test]
+    fn old_names_renamed() {
+        assert_eq!(renamed("ReVIctory", "ReVIctory: as its authors play").as_deref(), Some("As its authors play"));
+        assert_eq!(renamed("ReVIctory", "ReVIctory: S70").as_deref(), Some("S70"));
+        assert_eq!(renamed("ReVIctory", "Nameless"), None);
+    }
+
+    #[test]
     fn bat_presets() {
         let text = "@echo off\nREM ====\nREM  PRESET 4: Safe Mode (Stability)\nREM  Strict budgets.\nREM ====\nif not exist \"%ROOT%\\config.bat\" (\n  exit /b 1\n)\nset \"VICTORY_GAME_DIR=%GAME_DIR%\"\nset \"VICTORY_VSYNC=1\"\n  set \"VICTORY_AMBIENT=0.75\"\n\"%GAME_EXE%\"\n";
-        let p = parse_bat(text, "4_Safe_Mode", "b").unwrap();
-        assert_eq!(p.name, "b: Safe Mode (Stability)");
+        let p = parse_bat(text, "4_Safe_Mode").unwrap();
+        assert_eq!(p.name, "Safe Mode (Stability)");
         assert_eq!(p.desc, "Strict budgets.");
         assert_eq!(p.values.len(), 2, "paths (%VAR%) are Laurel's: {:?}", p.values);
         assert_eq!(p.values["VICTORY_AMBIENT"], "0.75");
-        assert_eq!(parse_bat("set \"VICTORY_X=1\"", "5_Wave_Test", "b").unwrap().name, "b: Wave Test");
-        assert!(parse_bat("echo hi", "x", "b").is_none());
+        assert_eq!(parse_bat("set \"VICTORY_X=1\"", "5_Wave_Test").unwrap().name, "Wave Test");
+        assert!(parse_bat("echo hi", "x").is_none());
     }
 
     #[test]
