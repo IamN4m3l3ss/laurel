@@ -39,6 +39,7 @@ enum Async {
     PatchFile(PathBuf),
     PrefixRemoved(String, Result<(), String>),
     Notice(String),
+    Sources(Vec<saves::SaveSet>),
     ZroxFile(PathBuf),
 }
 
@@ -67,6 +68,9 @@ struct State {
     updates: Arc<Mutex<HashMap<String, (usize, Vec<String>)>>>,
     asyncs: Arc<Mutex<VecDeque<Async>>>,
     sources: Vec<saves::SaveSet>,
+    /// Saves to import are being looked for (in the background) / were looked for at.
+    sources_looking: bool,
+    sources_at: Option<Instant>,
     log_tab: i32,
     sel: usize,
     last_slow: Instant,
@@ -138,6 +142,7 @@ fn icon(name: &str) -> Image {
         "build" => include_bytes!("../ui/icons/build.svg"),
         "refresh" => include_bytes!("../ui/icons/refresh.svg"),
         "play" => include_bytes!("../ui/icons/play.svg"),
+        "search" => include_bytes!("../ui/icons/search.svg"),
         _ => include_bytes!("../ui/icons/dot.svg"),
     };
     Image::load_from_svg_data(data).unwrap_or_default()
@@ -970,13 +975,27 @@ fn refresh_saves(app: &App, st: &mut State, b: &Build) {
     for e in std::fs::read_dir(util::data_home().join("laurel")).into_iter().flatten().flatten() {
         known.push((format!("Old Laurel profile {}", e.file_name().to_string_lossy()), e.path().join("data")));
     }
-    st.sources = saves::find_sources(&known, &title, &l.saves(b));
+    // looking for saves to import walks the Trash folders of every drive: in the background, once
+    // per opening of the sheet (it was on every refresh, and the sheet waited for it)
+    if !st.sources_looking && st.sources_at.is_none() {
+        st.sources_looking = true;
+        let (q, exclude) = (st.asyncs.clone(), l.saves(b));
+        std::thread::spawn(move || {
+            let found = saves::find_sources(&known, &title, &exclude);
+            q.lock().unwrap().push_back(Async::Sources(found));
+        });
+    }
     let src: Vec<Item> = st
         .sources
         .iter()
         .enumerate()
         .map(|(i, s)| Item { key: ss(i.to_string()), title: ss(&s.label), detail: ss(format!("{} story save{} · newest {} · {}", s.story(), if s.story() == 1 { "" } else { "s" }, util::ago(s.newest()), s.root.display())), icon: icon("import"), action: ss("Import"), primary: false, current: false })
         .collect();
+    let src = if src.is_empty() && st.sources_looking {
+        vec![Item { key: ss(""), title: ss("Looking for saves to import…"), detail: ss("in data folders and the Trash"), icon: icon("search"), action: ss(""), primary: false, current: false }]
+    } else {
+        src
+    };
     app.set_saves_sources(model(src));
     let bks: Vec<Item> = saves::backups(&st.l.backups(b))
         .iter()
@@ -1517,6 +1536,11 @@ fn tick(app: &App, st: &mut State) {
                 st.leftovers = v;
             }
             Async::Notice(text) => st.flash(&text, false),
+            Async::Sources(found) => {
+                st.sources = found;
+                st.sources_looking = false;
+                st.sources_at = Some(Instant::now());
+            }
             Async::ZroxFile(p) => match runtime::zrox_add(&st.l, &p) {
                 Ok(()) => {
                     st.l.cfg.zrox = true;
@@ -1768,6 +1792,9 @@ fn wire(app: &App, s: &S) {
         refresh_live(&app, st);
     });
     cb!(on_opened, |st, app, which: SharedString| {
+        if which.as_str() == "saves" {
+            st.sources_at = None; // looked for again on each opening
+        }
         if which.as_str() == "runtime" {
             st.prefix_sizes.clear();
         }
@@ -2376,6 +2403,8 @@ fn new_state() -> State {
         updates: Arc::new(Mutex::new(HashMap::new())),
         asyncs: Arc::new(Mutex::new(VecDeque::new())),
         sources: vec![],
+        sources_looking: false,
+        sources_at: None,
         log_tab: 0,
         sel: 0,
         last_slow: Instant::now() - Duration::from_secs(5),
