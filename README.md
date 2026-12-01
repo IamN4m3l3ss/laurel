@@ -6,8 +6,8 @@ Build, run and switch between game builds on Linux, on AMD or NVIDIA.
 
 ## Features
 
-- **Build menu:** add repos from GitHub or a folder. They build on their own and update when new
-  commits land.
+- **Build menu:** add repos from GitHub or a folder, on any branch (a `/tree/<branch>` link works
+  too). They build on their own and update when new commits land on their branch.
 - **Quick switching:** builds share the runtime and your saves; each keeps its own shader,
   pipeline and driver caches, so switching back to a build finds everything it made before.
 - **AMD and NVIDIA:** AMD runs on a patched runtime (RADV, vkd3d-proton, Wine); NVIDIA runs on
@@ -17,6 +17,8 @@ Build, run and switch between game builds on Linux, on AMD or NVIDIA.
   the patched runtime, or on a plain Proton if you prefer. Any build can be set by hand.
 - **Runtime panel:** pick Wine or Proton, turn off the patched RADV, vkd3d-proton or wineserver one
   at a time, and turn patches for the runtime or any build on and off.
+- **Controllers:** one switch makes DualSense and DualShock show up as the Xbox controller the game
+  reads.
 - **Prefixes:** changing Wine or Proton moves to a prefix made with it and keeps the old one for
   changing back. See every prefix with its size and Wine, and delete the ones you no longer need.
 - **Switch manager:** every switch a build reads, grouped by area, with the description from the
@@ -27,6 +29,7 @@ Build, run and switch between game builds on Linux, on AMD or NVIDIA.
   wallpaper colours apply, and changes with your wallpaper.
 - **Extras:** gamescope, MangoHud (minimal to full detail), FSR 4 upscaling and lsfg-vk frame
   generation.
+- **Logs:** the game's, the jobs' and Laurel's own, each with a Copy button for reports.
 - **Clean up:** finds old logs, crash dumps and leftovers, with their sizes.
 - **Updates itself:** the AppImage from the newest release, or a git checkout by pulling and building
   again; the new version starts when you press Restart.

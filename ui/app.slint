@@ -155,6 +155,9 @@ export component App inherits Window {
     in property <int> build-index;
     in-out property <string> b-name;
     in-out property <string> b-source;
+    in property <[string]> b-branches;
+    in property <string> laurel-log;
+    in property <int> b-branch-index;
     in-out property <string> b-exe;
     in property <string> b-detail;
     in property <bool> build-removable;
@@ -203,6 +206,8 @@ export component App inherits Window {
     callback build-remove();
     callback logs-tab(int);
     callback open-folder(string);
+    callback build-branch(int);
+    callback logs-copy();
     callback switch-group(int);
     callback switch-note(string, string);
 
@@ -476,6 +481,10 @@ export component App inherits Window {
         Text { text: b-detail; color: Theme.muted; font-size: Theme.small; wrap: char-wrap; min-width: 0px; }
         Row { label: "Name"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-name; } }
         Row { label: "Source"; note: "The repo folder"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-source; } }
+        if b-branches.length > 0: Row {
+            label: "Branch"; note: "Updates follow it";
+            Select { width: 300px; y: (parent.height - self.height) / 2; choices: b-branches; index: b-branch-index; enabled: !busy && !playing; chosen(i) => { build-branch(i); } }
+        }
         Row { label: "Executable"; note: "Only to use one from elsewhere"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-exe; placeholder: "found in the repo"; } }
         HorizontalLayout {
             spacing: 8px;
@@ -563,12 +572,15 @@ export component App inherits Window {
             IconBtn { icon: @image-url("icons/play.svg"); label: "Game"; active: log-tab == 0; clicked => { logs-tab(0); } }
             IconBtn { icon: @image-url("icons/build.svg"); label: "Jobs"; active: log-tab == 1; clicked => { logs-tab(1); } }
             IconBtn { icon: @image-url("icons/history.svg"); label: "Sessions"; active: log-tab == 2; clicked => { logs-tab(2); } }
+            IconBtn { icon: @image-url("icons/terminal.svg"); label: "Laurel"; active: log-tab == 3; clicked => { logs-tab(3); } }
             Rectangle { horizontal-stretch: 1; }
-            Btn { ghost: true; text: "Open log folder"; clicked => { open-folder("logs"); } }
+            if log-tab != 2: Btn { ghost: true; text: "Copy"; clicked => { logs-copy(); } }
+            Btn { ghost: true; text: "Open log folder"; clicked => { open-folder(log-tab == 3 ? "home" : "logs"); } }
         }
         // the sheet's height less its title, padding and the tab row: the log scrolls, not the sheet
         if log-tab == 0: LogView { text: game-log; height: max(200px, root.height - 150px); }
         if log-tab == 1: LogView { text: jobs-log; height: max(200px, root.height - 150px); }
+        if log-tab == 3: LogView { text: laurel-log; height: max(200px, root.height - 150px); }
         if log-tab == 2: VerticalLayout {
             for it in sessions: ItemView { item: it; act(k) => { item-act("session", k); } }
         }

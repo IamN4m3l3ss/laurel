@@ -26,6 +26,8 @@ pub fn title(mode: &str) -> &'static str {
         "setup" => "Setting up the runtime",
         "xwin" => "Installing cargo-xwin",
         "ge" => "Getting GE-Proton 11-15",
+        "branch" => "Switching branch",
+        "controller" => "Setting up controllers",
         "splitcache" => "Giving every build its own cache",
         "prefix" => "Making the prefix",
         "dxc" => "Getting the shader compiler",

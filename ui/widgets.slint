@@ -81,7 +81,8 @@ export component Toggle inherits Rectangle {
     TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => { root.checked = !root.checked; root.toggled(root.checked); }
+        // only reports it: Laurel sets checked (keeping it bound to the row's value)
+        clicked => { root.toggled(!root.checked); }
     }
 }
 
@@ -133,7 +134,8 @@ export component Select inherits Rectangle {
                             font-weight: i == root.index ? 700 : 400;
                         }
                     }
-                    ita := TouchArea { mouse-cursor: pointer; clicked => { root.index = i; root.chosen(i); } }
+                    // only reports the choice: Laurel sets the index (keeping it bound to the row's value)
+                    ita := TouchArea { mouse-cursor: pointer; clicked => { root.chosen(i); } }
                 }
             }
         }

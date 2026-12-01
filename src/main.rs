@@ -87,6 +87,10 @@ struct State {
     prefix_sizes: HashMap<PathBuf, u64>,
     /// The command that installs what is missing (the banner's Copy).
     deps_cmd: String,
+    /// The selected build's branches, as offered.
+    branch_list: Vec<String>,
+    /// Laurel's own log lines.
+    laurel_lines: VecDeque<String>,
 }
 
 type S = Rc<RefCell<State>>;
@@ -97,6 +101,29 @@ fn ss(s: impl AsRef<str>) -> SharedString {
 
 fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(v))
+}
+
+/// Puts rows into a list on screen, changing only the rows that differ. A list replaced as a whole
+/// rebuilds every row, and a dropdown open in one of them then lost the click (the main screen's
+/// dropdowns took no choice while a job ran and refreshed the screen).
+fn sync<T: Clone + 'static>(cur: ModelRc<T>, new: Vec<T>, same: impl Fn(&T, &T) -> bool, set: impl FnOnce(ModelRc<T>)) {
+    if cur.row_count() != new.len() {
+        set(model(new));
+        return;
+    }
+    for (i, n) in new.into_iter().enumerate() {
+        if !cur.row_data(i).is_some_and(|c| same(&c, &n)) {
+            cur.set_row_data(i, n);
+        }
+    }
+}
+
+fn same_strings(a: &ModelRc<SharedString>, b: &ModelRc<SharedString>) -> bool {
+    a.row_count() == b.row_count() && (0..a.row_count()).all(|i| a.row_data(i) == b.row_data(i))
+}
+
+fn same_opt(a: &Opt, b: &Opt) -> bool {
+    a.id == b.id && a.label == b.label && a.note == b.note && a.kind == b.kind && a.index == b.index && a.on == b.on && a.text == b.text && a.enabled == b.enabled && a.action == b.action && a.chip == b.chip && same_strings(&a.choices, &b.choices)
 }
 
 fn icon(name: &str) -> Image {
@@ -152,8 +179,27 @@ impl State {
     }
 
     fn flash(&mut self, text: &str, ok: bool) {
+        self.note(&format!("{} {text}", if ok { "·" } else { "!" }));
         self.progress = Some((if ok { 1.0 } else { 0.0 }, text.to_string(), false));
         self.hide_at = Some(Instant::now() + Duration::from_secs(if ok { 5 } else { 30 }));
+    }
+
+    /// Laurel's own log (Logs → Laurel, and laurel.log in its folder, kept under 1 MB): what it
+    /// said, the jobs it ran and how they ended, for a report.
+    fn note(&mut self, line: &str) {
+        let line = format!("{} {line}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+        let path = self.l.home.join("laurel.log");
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1_000_000) {
+            let _ = std::fs::rename(&path, self.l.home.join("laurel.old.log"));
+        }
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "{line}");
+        }
+        self.laurel_lines.push_back(line);
+        if self.laurel_lines.len() > 1000 {
+            self.laurel_lines.pop_front();
+        }
     }
 
     fn enqueue(&mut self, mode: &str, build: &str) {
@@ -428,6 +474,12 @@ fn set_wine(st: &mut State, proton: Option<PathBuf>) {
         st.flash("Wine changed: run Set up (Status) to make its prefix", true);
         return;
     }
+    // not set up yet: setup makes the prefix, with this Wine
+    if !backend::built_at(&st.l.xmem()) {
+        st.l.save();
+        st.flash("Wine changed: Set up (Status) makes the prefix with it", true);
+        return;
+    }
     let wine = runtime::wine_label(&st.l);
     match runtime::prefix_for_wine(&st.l, &wine) {
         Some(p) => {
@@ -532,6 +584,16 @@ fn runtime_groups(st: &mut State) -> Vec<Group> {
     open.action = ss("Open");
     groups.push(Group { title: ss("PREFIX"), note: ss(""), opts: model(vec![p, new, open]) });
 
+    // controllers: the game reads XInput; PlayStation pads become that through SDL
+    let state = runtime::ps_xinput_on(&st.l);
+    let mut pad = opt("r:controller", "PlayStation controllers as Xbox", match state {
+        None => "for DualSense and DualShock; the prefix is made first".into(),
+        Some(_) => "DualSense and DualShock through SDL, as the XInput controller the game reads (winebus DisableHidraw)".into(),
+    }, 0);
+    pad.on = state.unwrap_or(st.l.cfg.ps_xinput);
+    pad.enabled = state.is_some();
+    groups.push(Group { title: ss("CONTROLLER"), note: ss(""), opts: model(vec![pad]) });
+
     // every prefix, with what it holds and the Wine it was made with; Laurel's own can go
     let mut rows = vec![];
     st.prefix_rows.clear();
@@ -632,7 +694,7 @@ fn refresh(app: &App, st: &mut State) {
     let l = &st.l;
     // top bar
     let visible: Vec<&Build> = l.cfg.builds.iter().filter(|x| runtime::fits(l, x)).collect();
-    app.set_profiles(model(visible.iter().map(|x| ss(&x.name)).collect()));
+    sync(app.get_profiles(), visible.iter().map(|x| ss(&x.name)).collect(), |a, b| a == b, |m| app.set_profiles(m));
     app.set_profile_index(visible.iter().position(|x| x.id == b.id).unwrap_or(0) as i32);
     st.visible = visible.iter().map(|x| x.id.clone()).collect();
     let l = &st.l;
@@ -664,7 +726,7 @@ fn refresh(app: &App, st: &mut State) {
             0
         }
     };
-    app.set_presets(model(names));
+    sync(app.get_presets(), names, |a, b| a == b, |m| app.set_presets(m));
     app.set_preset_index(index);
     app.set_preset_custom(list.iter().any(|p| p.name == b.preset && p.origin == presets::Origin::Own));
     st.preset_list = list;
@@ -693,7 +755,7 @@ fn refresh(app: &App, st: &mut State) {
     }
     refresh_live(app, st);
     let launch = launch_rows(st, &b);
-    app.set_launch(model(launch));
+    sync(app.get_launch(), launch, same_opt, |m| app.set_launch(m));
     refresh_checks(app, st);
     refresh_sheet(app, st);
 }
@@ -748,7 +810,7 @@ fn refresh_checks(app: &App, st: &mut State) {
         .into_iter()
         .map(|c| Check { key: ss(c.key), ok: c.ok, title: ss(c.title), detail: ss(c.detail), action: ss(c.action) })
         .collect();
-    app.set_checks(model(rows));
+    sync(app.get_checks(), rows, |a, b| a == b, |m| app.set_checks(m));
     // what is not installed: required first (setup and building fail without it), then optional
     let (need, want) = advice::missing(&st.l, &b);
     let note = match (need.is_empty(), want.is_empty()) {
@@ -757,7 +819,7 @@ fn refresh_checks(app: &App, st: &mut State) {
         (true, false) => format!("Not installed, for your settings: {}", want.join(", ")),
         (false, false) => format!("Not installed, needed: {} · for your settings: {}", need.join(", "), want.join(", ")),
     };
-    st.deps_cmd = advice::install_all(&need.iter().chain(want.iter()).copied().collect::<Vec<_>>());
+    st.deps_cmd = advice::install_all(&need.iter().chain(want.iter()).cloned().collect::<Vec<_>>());
     app.set_deps_note(ss(note));
     app.set_deps_cmd(ss(&st.deps_cmd));
     app.set_deps_needed(!need.is_empty());
@@ -815,6 +877,7 @@ fn refresh_sheet(app: &App, st: &mut State) {
             let cols = app.get_log_chars().max(40) as usize;
             app.set_game_log(ss(wrap_log(st.game_lines.iter().rev().take(200).rev(), cols)));
             app.set_jobs_log(ss(wrap_log(st.job_lines.iter().rev().take(200).rev(), cols)));
+            app.set_laurel_log(ss(wrap_log(st.laurel_lines.iter().rev().take(300).rev(), cols)));
             let items: Vec<Item> = backend::sessions(&st.l, &b, 30)
                 .iter()
                 .map(|s| Item {
@@ -922,12 +985,17 @@ fn refresh_builds(app: &App, st: &mut State) {
         app.set_b_name(ss(&x.name));
         app.set_b_source(ss(if x.kind == "xmem" { l.xmem().display().to_string() } else { x.source.clone() }));
         app.set_b_exe(ss(&x.exe));
+        // its branches (a repo of its own: xmem's runtime follows main)
+        let (list, current) = if x.kind == "repo" && Path::new(&x.source).join(".git").exists() { backend::branches(Path::new(&x.source)) } else { (vec![], String::new()) };
+        app.set_b_branch_index(list.iter().position(|b| *b == current).unwrap_or(0) as i32);
+        app.set_b_branches(model(list.iter().map(ss).collect()));
+        st.branch_list = list;
         let cloned = x.kind == "repo" && Path::new(&x.source).starts_with(l.home.join("repos")) && Path::new(&x.source).symlink_metadata().is_ok_and(|m| m.is_dir()) && !Path::new(&x.source).parent().is_some_and(|p| p != l.home.join("repos"));
         app.set_build_removable(x.kind != "xmem");
         app.set_remove_confirm(ss(if cloned { "Click again: remove and delete the clone" } else { "Click again to remove" }));
         app.set_b_detail(ss(format!("{} · saves in {} · exe {}", if x.kind == "xmem" { "the xmem runtime's own build" } else { "a repo run on the xmem runtime" }, l.saves(x).display(), l.exe(x).display())));
     }
-    app.set_globals(model(global_rows(st)));
+    sync(app.get_globals(), global_rows(st), same_opt, |m| app.set_globals(m));
     let left: Vec<Item> = st
         .leftovers
         .iter()
@@ -953,8 +1021,22 @@ fn start_next(st: &mut State) {
     let x = l.xmem();
     let cmd = match mode.as_str() {
         "clone" => {
-            let name = id.trim_end_matches('/').trim_end_matches(".git").rsplit('/').next().unwrap_or("repo").to_string();
-            Some(backend::Cmd { argv: vec!["git".into(), "clone".into(), "--progress".into(), "--filter=blob:none".into(), id.clone(), l.home.join("repos").join(name).display().to_string()], env: vec![], cwd: l.home.clone() })
+            // a link to a branch (github.com/someone/fork/tree/branch) clones that branch
+            let (url, branch) = match id.split_once("/tree/") {
+                Some((u, b)) => (u.to_string(), Some(b.trim_end_matches('/').to_string())),
+                None => (id.clone(), None),
+            };
+            let name = url.trim_end_matches('/').trim_end_matches(".git").rsplit('/').next().unwrap_or("repo").to_string();
+            let mut argv: Vec<String> = vec!["git".into(), "clone".into(), "--progress".into(), "--filter=blob:none".into()];
+            if let Some(b) = branch {
+                argv.extend(["-b".into(), b]);
+            }
+            argv.extend([url, l.home.join("repos").join(name).display().to_string()]);
+            Some(backend::Cmd { argv, env: vec![], cwd: l.home.clone() })
+        }
+        "branch" => {
+            let (bid, branch) = id.split_once('\t').unwrap_or((&id, ""));
+            l.cfg.builds.iter().find(|b| b.id == bid).map(|b| backend::branch_command(&l.source(b), branch))
         }
         "selfupdate" => {
             let url = st.updates.lock().unwrap().get("laurel").and_then(|(_, s)| s.get(1).cloned()).unwrap_or_default();
@@ -964,6 +1046,7 @@ fn start_next(st: &mut State) {
         "dxc" => Some(runtime::dxc_command(l)),
         "patches" => runtime::patches_command(l, &id),
         "splitcache" => backend::split_cache_command(l),
+        "controller" => Some(runtime::ps_xinput_command(l, id == "1")),
         "ge" => Some(runtime::ge_command()),
         "xwin" => Some(backend::Cmd { argv: vec!["cargo".into(), "install".into(), "--locked".into(), "cargo-xwin".into()], env: vec![], cwd: l.home.clone() }),
         "getxmem" => Some(backend::Cmd { argv: vec!["git".into(), "clone".into(), "--progress".into(), model::XMEM_URL.into(), l.home.join("xmem").display().to_string()], env: vec![], cwd: l.home.clone() }),
@@ -998,6 +1081,7 @@ fn start_next(st: &mut State) {
     };
     let total = st.l.cfg.builds.iter().find(|b| b.id == id).map(|b| backend::meta(&st.l, b)["shader_total"].as_u64().unwrap_or(26000)).unwrap_or(26000);
     st.job_last.clear();
+    st.note(&format!("job {mode} {id}: {}", cmd.argv.iter().take(3).cloned().collect::<Vec<_>>().join(" ")));
     st.job = Some(tasks::Job::start(&mode, &id, cmd, total));
     st.job_started = Some(Instant::now());
     let _ = x;
@@ -1042,7 +1126,8 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
                 if mode == "getxmem" {
                     st.l.cfg.xmem_dir = st.l.home.join("xmem").display().to_string();
                     backend::first_conf(&st.l, &st.l.xmem());
-                    st.enqueue("setup", "xmem");
+                    // next, before what was queued after it (shaders and the like need it)
+                    st.queue.push_front(("setup".into(), "xmem".into()));
                 }
                 let added = st.l.discover();
                 st.l.save();
@@ -1054,6 +1139,10 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
                 }
             }
             "prefix" => {
+                // the controller setting goes into every prefix made
+                if st.l.cfg.ps_xinput {
+                    st.queue.push_front(("controller".into(), "1".into()));
+                }
                 let wine = runtime::wine_label(&st.l);
                 st.l.cfg.prefix_wine.insert(id.clone(), wine);
                 st.prefix_sizes.clear();
@@ -1065,6 +1154,7 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
                 }
             }
             "ge" => use_ge(st),
+            "controller" => st.prefix_sizes.clear(),
             "splitcache" => {
                 // pipelines made ahead, counted again in each build's own cache
                 for b in st.l.cfg.builds.clone() {
@@ -1103,6 +1193,14 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
         }
     }
     let label = format!("{}: {message}", tasks::title(&mode));
+    st.note(&format!("job {mode} {id} {}: {message}", if ok { "done" } else { "failed" }));
+    if !ok {
+        // the job's last lines, for whoever reads the report
+        let tail: Vec<String> = st.job_last.iter().rev().take(8).rev().map(|l| format!("    {l}")).collect();
+        for l in tail {
+            st.note(&l);
+        }
+    }
     if ok {
         if st.queue.is_empty() && st.play_after.is_none() {
             st.flash(&label, true);
@@ -1146,7 +1244,21 @@ fn play(st: &mut State) {
         st.flash("No NVIDIA build yet: Status → Get one", false);
         return;
     }
-    if runtime::plain(&st.l) && !runtime::dxc_ready(&st.l) {
+    // what is missing, said before anything is tried
+    let (need, _) = advice::missing(&st.l, &b);
+    let kind = runtime::kind(&st.l, &b);
+    let root = runtime::root(&st.l, &b);
+    let ready = kind == runtime::Kind::Plain || backend::built_at(&root);
+    if !need.is_empty() && (!ready || !st.l.exe(&b).exists()) {
+        st.flash(&format!("Install first: {} (Copy in Status has the command)", need.join(", ")), false);
+        return;
+    }
+    if kind != runtime::Kind::Plain && !root.join("run.sh").exists() {
+        st.enqueue("getxmem", "xmem");
+    } else if !ready {
+        st.enqueue("setup", &b.id);
+    }
+    if kind == runtime::Kind::Plain && !runtime::dxc_ready(&st.l) {
         st.enqueue("dxc", &b.id);
     }
     if !st.l.exe(&b).exists() {
@@ -1382,6 +1494,12 @@ fn tick(app: &App, st: &mut State) {
         };
         if before != st.game_state {
             changed = true;
+            // a run that ended may have made pipelines (at its start, or as it went): counted again
+            if st.game_state == "idle" {
+                if let Some(b) = st.build() {
+                    backend::count_native(&st.l, &b, false);
+                }
+            }
             if st.game_state == "idle" && st.startup {
                 st.startup = false;
                 st.progress = None;
@@ -1549,6 +1667,12 @@ fn wire(app: &App, s: &S) {
         refresh_sheet(&app, st);
     });
     cb!(on_opt_toggled, |st, app, id: SharedString, v: bool| {
+        if id.as_str() == "r:controller" {
+            st.l.cfg.ps_xinput = v;
+            st.l.save();
+            st.enqueue("controller", if v { "1" } else { "0" });
+            start_next(st);
+        }
         if let Some(part) = id.strip_prefix("r:part:") {
             st.l.cfg.xmem_off.retain(|p| p != part);
             if !v {
@@ -1720,8 +1844,29 @@ fn wire(app: &App, s: &S) {
         let cur = st.l.cfg.current.clone();
         match key.as_str() {
             "all" => {
-                st.enqueue("shaders", &cur);
-                st.enqueue("warm", &cur);
+                // Status in order: what is missing first, then each step not done yet
+                if let Some(b) = st.build() {
+                    let (need, _) = advice::missing(&st.l, &b);
+                    if !need.is_empty() {
+                        st.flash(&format!("Install first: {} (Copy in Status has the command)", need.join(", ")), false);
+                    } else {
+                        let kind = runtime::kind(&st.l, &b);
+                        let root = runtime::root(&st.l, &b);
+                        if kind != runtime::Kind::Plain && !root.join("run.sh").exists() {
+                            st.enqueue("getxmem", "xmem"); // its setup follows
+                        } else if kind != runtime::Kind::Plain && !backend::built_at(&root) {
+                            st.enqueue("setup", &b.id);
+                        }
+                        if kind == runtime::Kind::Plain && !runtime::dxc_ready(&st.l) {
+                            st.enqueue("dxc", &b.id);
+                        }
+                        if !st.l.exe(&b).exists() {
+                            st.enqueue("build", &b.id);
+                        }
+                        st.enqueue("shaders", &b.id);
+                        st.enqueue("warm", &b.id);
+                    }
+                }
             }
             "restart" => selfupdate::restart(),
             "update" => {
@@ -1749,20 +1894,8 @@ fn wire(app: &App, s: &S) {
             "xwin" => st.enqueue("xwin", &cur),
             "ge" => use_ge(st),
             "copydeps" => {
-                // wl-copy on Wayland, xclip on X11; else the command is shown to copy by hand
                 let cmd = st.deps_cmd.clone();
-                let copied = [("wl-copy", vec![]), ("xclip", vec!["-selection", "clipboard"])].into_iter().any(|(prog, args)| {
-                    advice::has(prog)
-                        && std::process::Command::new(prog).args(args).stdin(std::process::Stdio::piped()).spawn().is_ok_and(|mut c| {
-                            use std::io::Write;
-                            c.stdin.take().is_some_and(|mut i| i.write_all(cmd.as_bytes()).is_ok()) && c.wait().is_ok_and(|s| s.success())
-                        })
-                });
-                if copied {
-                    st.flash("Copied: paste it in a terminal and run it, then come back", true);
-                } else {
-                    st.flash(&format!("Run in a terminal: {cmd}"), true);
-                }
+                copy_text(st, &cmd, "Copied: paste it in a terminal and run it, then come back");
             }
             "nvbuild" => st.enqueue("clone", runtime::NVIDIA_FORK),
             "build" | "shaders" | "warm" => {
@@ -1927,6 +2060,17 @@ fn wire(app: &App, s: &S) {
         }
         refresh(&app, st);
     });
+    cb!(on_build_branch, |st, app, i: i32| {
+        if let (Some(b), Some(branch)) = (st.l.cfg.builds.get(st.sel).cloned(), st.branch_list.get(i as usize).cloned()) {
+            if !st.busy() && !st.playing() {
+                st.enqueue("branch", &format!("{}\t{branch}", b.id));
+                st.enqueue("build", &b.id);
+                start_next(st);
+                st.flash(&format!("{}: switching to {branch}, then building", b.name), true);
+            }
+        }
+        refresh(&app, st);
+    });
     cb!(on_build_select, |st, app, i: i32| {
         st.sel = i as usize;
         refresh_sheet(&app, st);
@@ -1971,6 +2115,16 @@ fn wire(app: &App, s: &S) {
         }
         refresh(&app, st);
     });
+    cb!(on_logs_copy, |st, app| {
+        // the whole tab, as written (not as wrapped on screen)
+        let text = match st.log_tab {
+            0 => st.game_lines.iter().cloned().collect::<Vec<_>>().join("\n"),
+            1 => st.job_lines.iter().cloned().collect::<Vec<_>>().join("\n"),
+            _ => st.laurel_lines.iter().cloned().collect::<Vec<_>>().join("\n"),
+        };
+        copy_text(st, &text, "Copied the log");
+        refresh_live(&app, st);
+    });
     cb!(on_logs_tab, |st, app, i: i32| {
         st.log_tab = i;
         refresh_sheet(&app, st);
@@ -1987,6 +2141,22 @@ fn wire(app: &App, s: &S) {
         util::open(&p);
         let _ = &app;
     });
+}
+
+/// Puts text on the clipboard: wl-copy on Wayland, xclip on X11; without either, says so.
+fn copy_text(st: &mut State, text: &str, done: &str) {
+    let copied = [("wl-copy", vec![]), ("xclip", vec!["-selection", "clipboard"])].into_iter().any(|(prog, args)| {
+        advice::has(prog)
+            && std::process::Command::new(prog).args(args).stdin(std::process::Stdio::piped()).spawn().is_ok_and(|mut c| {
+                use std::io::Write;
+                c.stdin.take().is_some_and(|mut i| i.write_all(text.as_bytes()).is_ok()) && c.wait().is_ok_and(|s| s.success())
+            })
+    });
+    if copied {
+        st.flash(done, true);
+    } else {
+        st.flash(&format!("Copying needs wl-clipboard (Wayland) or xclip: {}", advice::install("wl-copy")), false);
+    }
 }
 
 /// First start, card not chosen: the choice comes before anything is fetched or set up.
@@ -2061,6 +2231,8 @@ fn new_state() -> State {
         prefix_rows: vec![],
         prefix_sizes: HashMap::new(),
         deps_cmd: String::new(),
+        branch_list: vec![],
+        laurel_lines: VecDeque::new(),
         leftovers: vec![],
         leftovers_note: "Look for old logs, crash dumps, what removed builds left, and old setups' prefixes and folders.".into(),
     }
@@ -2202,6 +2374,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // once, after an update from a version with one shared cache: each build gets its own first
     {
         let mut st = s.borrow_mut();
+        let card = runtime::gpu(&st.l);
+        let builds: Vec<String> = st.l.cfg.builds.iter().map(|b| format!("{} ({})", b.name, kind_label(runtime::kind(&st.l, b)))).collect();
+        st.note(&format!("Laurel {} started · card {} · {}", selfupdate::current(), if card.is_empty() { "not chosen" } else { card }, builds.join(", ")));
         if st.l.shared_cache().is_some() {
             st.queue.push_back(("splitcache".into(), String::new()));
         }

@@ -70,9 +70,15 @@ pub fn native_dir(l: &Laurel, b: &Build) -> Option<PathBuf> {
 /// The native pipelines folder this build made: its name holds a fingerprint of the build's translator
 /// and the driver, so a build (and driver) has its own (in the build's cache).
 fn own_native_dir(l: &Laurel, b: &Build) -> Option<PathBuf> {
-    let name = meta(l, b)["native_dir"].as_str()?.to_string();
-    let d = l.cache(b).join("pipelines").join(name);
-    d.is_dir().then_some(d)
+    if let Some(name) = meta(l, b)["native_dir"].as_str() {
+        let d = l.cache(b).join("pipelines").join(name);
+        if d.is_dir() {
+            return Some(d);
+        }
+    }
+    // its own cache (not the shared one of earlier versions) holds only its own: the newest there,
+    // also when the game made them (at its start) rather than a warm
+    if l.shared_cache().is_none() { native_dir(l, b) } else { None }
 }
 
 /// The build has a list of the pipelines its runs used (warm --used makes those): a cache that
@@ -86,14 +92,34 @@ pub fn used_list(l: &Laurel, b: &Build) -> bool {
 pub fn pipelines(l: &Laurel, b: &Build) -> (u64, u64, u64) {
     let m = meta(l, b);
     let book = std::fs::metadata(l.cache(b).join("pipelines/known-pipelines.bin")).map(|m| m.len()).unwrap_or(0);
-    let made = if own_native_dir(l, b).is_some() { m["pipelines_on_disk"].as_u64().unwrap_or(0) } else { 0 };
+    let counted = m["native_dir"].as_str().is_some_and(|k| k.starts_with("done:") && warm_done(l, b).is_some());
+    let made = if counted || own_native_dir(l, b).is_some() { m["pipelines_on_disk"].as_u64().unwrap_or(0) } else { 0 };
     (m["pipelines_known"].as_u64().unwrap_or(0), made, book)
+}
+
+/// Builds that leave the pipelines they make to the driver's cache (no native-* folder) list them
+/// in pipelines/warm-done.txt as "<fingerprint>/<how> <key>": those made for the current translator
+/// and driver (the fingerprint of the newest line). (fingerprint, how many)
+fn warm_done(l: &Laurel, b: &Build) -> Option<(String, u64)> {
+    let text = read(l.cache(b).join("pipelines/warm-done.txt"));
+    let fp = |line: &str| line.split_whitespace().next().map(|f| f.split('/').next().unwrap_or(f).to_string());
+    let current = text.lines().rev().find_map(fp)?;
+    let n = text.lines().filter(|line| fp(line).as_deref() == Some(current.as_str())).count() as u64;
+    Some((current, n))
 }
 
 /// Counts the build's own folder; `just_ran`: the build has just made pipelines, so the newest folder
 /// is its own (how a build's folder is first found).
 pub fn count_native(l: &Laurel, b: &Build, just_ran: bool) {
-    let Some(d) = own_native_dir(l, b).or_else(|| if just_ran { native_dir(l, b) } else { None }) else {
+    let dir = own_native_dir(l, b).or_else(|| if just_ran { native_dir(l, b) } else { None });
+    // no folder of its own: what its warm-done list says it made (in the driver's cache)
+    if dir.is_none() && l.shared_cache().is_none() {
+        if let Some((fp, n)) = warm_done(l, b) {
+            set_meta(l, b, &[("pipelines_on_disk", json!(n)), ("native_dir", json!(format!("done:{fp}")))]);
+            return;
+        }
+    }
+    let Some(d) = dir else {
         // a folder named that is not in the build's cache (another build's, from when they shared one)
         if !meta(l, b)["native_dir"].is_null() {
             set_meta(l, b, &[("native_dir", Value::Null), ("pipelines_on_disk", json!(0))]);
@@ -108,6 +134,10 @@ pub fn count_native(l: &Laurel, b: &Build, just_ran: bool) {
 }
 
 pub fn note_warm_line(l: &Laurel, b: &Build, line: &str) -> bool {
+    // a warm's first line: "83548 pipelines known, 0 made before …"
+    if let Some(c) = regex::Regex::new(r"^\s*(\d+) pipelines known, (\d+) made before").unwrap().captures(line) {
+        set_meta(l, b, &[("pipelines_known", json!(c[1].parse::<u64>().unwrap_or(0)))]);
+    }
     let re = regex::Regex::new(r"(\d+) of (\d+) native pipelines on disk").unwrap();
     if let Some(c) = re.captures(line) {
         let nd = native_dir(l, b).map(|d| d.file_name().unwrap().to_string_lossy().to_string());
@@ -234,13 +264,47 @@ pub fn check_update(xmem: &Path) -> Option<(usize, Vec<String>)> {
     if !xmem.join(".git").exists() {
         return None;
     }
-    let ok = Command::new("git").args(["-C"]).arg(xmem).args(["fetch", "-q", "origin", "main"]).status().ok()?.success();
+    // the branch it follows (a repo may be on another branch, or its default be master): its upstream
+    let up = Command::new("git").arg("-C").arg(xmem).args(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).output().ok();
+    let up = up.filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let (remote, branch) = up.split_once('/').unwrap_or(("origin", "main"));
+    let ok = Command::new("git").args(["-C"]).arg(xmem).args(["fetch", "-q", remote, branch]).status().ok()?.success();
     if !ok {
         return None;
     }
     let out = Command::new("git").arg("-C").arg(xmem).args(["log", "--format=%s", "HEAD..FETCH_HEAD"]).output().ok()?;
     let subjects: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect();
     Some((subjects.len(), subjects.into_iter().take(3).collect()))
+}
+
+/// A repo's branches on its remote (as last fetched) and the one checked out.
+pub fn branches(src: &Path) -> (Vec<String>, String) {
+    let git = |args: &[&str]| Command::new("git").arg("-C").arg(src).args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let mut list: Vec<String> = git(&["branch", "-r", "--format=%(refname:short)"])
+        .lines()
+        .filter_map(|l| l.split_once('/').map(|(_, b)| b.to_string()))
+        .filter(|b| b != "HEAD" && !b.is_empty())
+        .collect();
+    let current = git(&["rev-parse", "--abbrev-ref", "HEAD"]).trim().to_string();
+    if !current.is_empty() && current != "HEAD" && !list.contains(&current) {
+        list.insert(0, current.clone());
+    }
+    list.sort();
+    list.dedup();
+    (list, current)
+}
+
+/// Switches a repo to a branch of its remote, following it from then on (updates pull it). Work in
+/// the repo is never thrown away: with local changes it stops and says so.
+pub fn branch_command(src: &Path, branch: &str) -> Cmd {
+    let body = r#"set -e
+if ! git diff --quiet || ! git diff --cached --quiet; then echo "this repo has local changes: commit or stash them first (nothing was switched)"; exit 1; fi
+echo "fetching $1"
+git fetch -q origin "$1"
+if git show-ref --verify --quiet "refs/heads/$1"; then git switch -q "$1"; git branch -q --set-upstream-to="origin/$1"; git merge -q --ff-only "origin/$1" || true
+else git switch -q -c "$1" --track "origin/$1"; fi
+echo "on $1 at $(git log -1 --format='%h %s')""#;
+    Cmd { argv: vec!["bash".into(), "-c".into(), body.into(), "laurel".into(), branch.into()], env: vec![], cwd: src.to_path_buf() }
 }
 
 // ----------------------------------------------------------------------------- frame gen
@@ -891,6 +955,14 @@ mod cache_tests {
         let env: Vec<String> = pairs(&l, last);
         assert!(env.contains(&format!("MESA_SHADER_CACHE_DIR={}", dir.join("cache/last/driver/mesa").display())));
         assert!(env.iter().any(|p| p == "MESA_SHADER_CACHE_MAX_SIZE=8G"));
+        // a build that leaves its pipelines to the driver: counted from warm-done.txt, current
+        // fingerprint only; a second warm with nothing to make keeps the count
+        std::fs::create_dir_all(dir.join("cache/new/pipelines")).unwrap();
+        std::fs::write(dir.join("cache/new/pipelines/warm-done.txt"), "old/kept a\nold/kept b\nfp1/kept c\nfp1/kept d\nfp1/kept e\n").unwrap();
+        count_native(&l, new, true);
+        assert_eq!(pipelines(&l, new).1, 3);
+        note_warm_line(&l, new, "83548 pipelines known, 3 made before (fp1/kept), 0 bad; 0 to make");
+        assert_eq!(pipelines(&l, new).0, 83548);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

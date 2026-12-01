@@ -55,6 +55,12 @@ fn package(program: &str, family: &str) -> Option<&'static str> {
         "gamescope" => ["gamescope", "gamescope", "gamescope", "gamescope"],
         "mangohud" => ["mangohud", "mangohud", "mangohud", "mangohud"],
         "make" => ["make", "make", "make", "make"],
+        "wl-copy" => ["wl-clipboard", "wl-clipboard", "wl-clipboard", "wl-clipboard"],
+        "xclip" => ["xclip", "xclip", "xclip", "xclip"],
+        "llvm-lib" | "llvm-ar" => ["llvm", "llvm", "llvm", "llvm"],
+        "widl" => ["mingw-w64-tools", "mingw-w64-tools", "mingw64-tools", "mingw64-tools"],
+        "systemd-run" => ["systemd", "systemd", "systemd", "systemd"],
+        "unshare" => ["util-linux", "util-linux", "util-linux", "util-linux"],
         "xz" => ["xz", "xz-utils", "xz", "xz"],
         "patch" => ["patch", "patch", "patch", "patch"],
         "tar" => ["tar", "tar", "tar", "tar"],
@@ -84,38 +90,57 @@ pub fn install(program: &str) -> String {
 /// The programs this build's way of running needs that are not installed: (required, optional).
 /// Required: what building, setting up and running need; optional: what a setting you chose uses
 /// (gamescope, MangoHud, folder pickers, umu-run).
-pub fn missing(l: &crate::model::Laurel, b: &crate::model::Build) -> (Vec<&'static str>, Vec<&'static str>) {
+pub fn missing(l: &crate::model::Laurel, b: &crate::model::Build) -> (Vec<String>, Vec<String>) {
     use crate::runtime::{self, Kind};
-    let mut need: Vec<&'static str> = vec!["git", "curl", "unzip", "tar", "cargo", "cargo-xwin"];
-    let mut want: Vec<&'static str> = vec!["zenity"];
+    let mut need: Vec<String> = ["git", "curl", "unzip", "tar", "cargo", "cargo-xwin"].map(String::from).to_vec();
+    let mut want: Vec<String> = vec!["zenity".into()];
     match runtime::kind(l, b) {
         Kind::Xmem | Kind::Own => {
-            // xmem's setup.sh: its patched Mesa (meson, ninja, glslang), vkd3d-proton (mingw), the
-            // Windows build (clang, lld), Wine's server (flex, bison, make)
-            need.extend(["python3", "meson", "ninja", "glslangValidator", "clang", "lld-link", "x86_64-w64-mingw32-gcc", "make", "flex", "bison", "patch", "xz"]);
-            if crate::backend::run_conf(l).lines().any(|x| x.trim() == "USE_SYSTEM_WINE=1") {
-                need.push("wine");
+            // what the runtime's own setup.sh checks for (exact for any version or fork of it)
+            need.extend(setup_tools(&runtime::root(l, b)));
+            need.push("meson".into());
+            if crate::backend::run_conf(l).lines().any(|x| x.trim() == "USE_SYSTEM_WINE=1") || crate::backend::conf_value(&crate::backend::run_conf(l), "PROTON").is_none() {
+                need.push("wine".into());
             }
         }
-        Kind::Plain => want.push("umu-run"),
+        Kind::Plain => want.push("umu-run".into()),
     }
     if b.display == "gamescope" {
-        want.push("gamescope");
+        want.push("gamescope".into());
     }
     if b.hud {
-        want.push("mangohud");
+        want.push("mangohud".into());
     }
-    let absent = |v: Vec<&'static str>| v.into_iter().filter(|p| !has(p)).collect::<Vec<_>>();
+    let absent = |mut v: Vec<String>| {
+        v.dedup();
+        let mut seen = vec![];
+        v.retain(|p| !seen.contains(p) && { seen.push(p.clone()); true } && !has(p));
+        v
+    };
     (absent(need), absent(want))
 }
 
+/// The tools a runtime's setup.sh checks for (its `for t in …; do command -v` list); xmem's list as
+/// it was when the runtime has none.
+pub fn setup_tools(root: &std::path::Path) -> Vec<String> {
+    let text = crate::util::read(root.join("setup.sh"));
+    let re = regex::Regex::new(r"for t in ([^;\n]+); do\s*\n\s*command -v").unwrap();
+    match re.captures(&text) {
+        Some(c) => c[1].split_whitespace().map(String::from).collect(),
+        None => "git curl unzip tar xz python3 ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-strip widl cargo rustup make flex bison systemd-run unshare"
+            .split_whitespace()
+            .map(String::from)
+            .collect(),
+    }
+}
+
 /// One line that installs them all: the distribution's packages, then cargo-xwin (cargo's own).
-pub fn install_all(programs: &[&str]) -> String {
+pub fn install_all<S: AsRef<str>>(programs: &[S]) -> String {
     let mut pkgs: Vec<&str> = vec![];
     let mut after: Vec<String> = vec![];
     let fam = manager();
     for p in programs {
-        match *p {
+        match p.as_ref() {
             "cargo-xwin" => after.push("cargo install --locked cargo-xwin".into()),
             "cargo" => {
                 if let Some((_, f)) = fam {
@@ -144,6 +169,11 @@ pub fn install_all(programs: &[&str]) -> String {
 pub fn explain(lines: &[String]) -> Option<String> {
     let text = lines.join("\n");
     let find = |re: &str| regex::Regex::new(re).unwrap().captures(&text).map(|c| c.get(1).map(|m| m.as_str().to_string()).unwrap_or_default());
+    // a runtime's setup.sh: "install first: clang-cl flex bison"
+    if let Some(list) = find(r"install first: ([^\n]+)") {
+        let tools: Vec<&str> = list.split_whitespace().collect();
+        return Some(format!("Setting up needs programs that are not installed ({}). Run `{}` in a terminal (Copy in Status has it), then Set up again.", tools.join(", "), install_all(&tools)));
+    }
     // cargo's own "no such command: `xwin`" (it then suggests `cargo search`)
     if let Some(sub) = find(r"no such command: `([\w-]+)`") {
         return Some(if sub == "xwin" { install("cargo-xwin") } else { format!("cargo-{sub} is not installed. Run `cargo install --locked cargo-{sub}` in a terminal, then try again.") });
@@ -173,7 +203,7 @@ pub fn explain(lines: &[String]) -> Option<String> {
     if text.contains("no game: write GAME=") {
         return Some("No game folder is set. Choose it under Builds → Game folder, then try again.".into());
     }
-    if text.contains("not built yet: run") && text.contains("setup.sh") {
+    if text.contains("the runtime is not set up yet") || text.contains("no sdk: run") || text.contains("not built yet: run") && text.contains("setup.sh") {
         return Some("The runtime is not set up yet. Press Set up on the Runtime row in Status, then try again.".into());
     }
     if text.contains("is not the file expected") {
@@ -203,7 +233,7 @@ mod tests {
         if manager().is_some() {
             assert!(line.contains("flex") && line.contains("lld"), "{line}");
         }
-        assert_eq!(install_all(&[]), "");
+        assert_eq!(install_all::<&str>(&[]), "");
     }
 
     #[test]
@@ -223,5 +253,10 @@ mod tests {
         let mem = lines("not enough free memory: 5000 MiB available");
         assert!(explain(&mem).unwrap().contains("5000 MiB"));
         assert_eq!(explain(&lines("something else went wrong")), None);
+        let first = explain(&lines("install first: clang-cl flex bison")).unwrap();
+        assert!(first.contains("clang-cl, flex, bison"), "{first}");
+        if manager().is_some_and(|(_, f)| f == "arch") {
+            assert!(first.contains("clang flex bison"), "{first}");
+        }
     }
 }

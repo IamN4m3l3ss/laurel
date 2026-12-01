@@ -352,6 +352,9 @@ pub fn prefix_command(l: &Laurel, path: &Path) -> Cmd {
 source "$1/env.sh"
 export WINEPREFIX="$2"
 mkdir -p "$WINEPREFIX"
+if [ -z "$3" ] && [ ! -f "$1/deps/vkd3d/build/libs/d3d12/d3d12.dll" ]; then
+  echo "the runtime is not set up yet: press Set up in Status first"; exit 1
+fi
 if [ ! -f "$WINEPREFIX/system.reg" ]; then
   echo "creating the prefix $WINEPREFIX"
   WINEDLLOVERRIDES='mscoree,mshtml=d;winemenubuilder.exe=d' WINESERVER="$WINESERVER_BIN" "$WINE_BIN" wineboot -u
@@ -376,6 +379,53 @@ echo "prefix ready""#;
         env: vec![],
         cwd: root,
     }
+}
+
+/// Whether the prefix's winebus reads controllers through SDL instead of hidraw (DisableHidraw=1):
+/// a DualSense or DualShock then shows up as an XInput (Xbox) controller, the kind the game reads.
+/// None: the prefix is not made yet.
+pub fn ps_xinput_on(l: &Laurel) -> Option<bool> {
+    let reg = read(prefix(l).join("system.reg"));
+    if reg.is_empty() {
+        return None;
+    }
+    let mut inside = false;
+    for line in reg.lines() {
+        if line.starts_with('[') {
+            // reg add writes CurrentControlSet, a link: the registry file holds ControlSet001
+            let key = line.to_lowercase();
+            inside = key.starts_with(r"[system\\controlset001\\services\\winebus]") || key.starts_with(r"[system\\currentcontrolset\\services\\winebus]");
+        } else if inside && line.to_lowercase().starts_with("\"disablehidraw\"=") {
+            return Some(line.trim().ends_with("00000001"));
+        }
+    }
+    Some(false)
+}
+
+/// Sets winebus's DisableHidraw in the current prefix, with the Wine that prefix belongs to.
+pub fn ps_xinput_command(l: &Laurel, on: bool) -> Cmd {
+    let value = if on { "1" } else { "0" };
+    let key = r"HKLM\System\CurrentControlSet\Services\winebus";
+    let pre = prefix(l).display().to_string();
+    if plain(l) {
+        let proton = nv_proton(l).unwrap_or_default();
+        let body = r#"set -e
+if [ ! -f "$2/system.reg" ]; then echo "the prefix is made at the first start: play once, then set this"; exit 1; fi
+export WINEPREFIX="$2" WINEDEBUG=-all
+export LD_LIBRARY_PATH="$1/files/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+"$1/files/bin/wine" reg add "$3" /v DisableHidraw /t REG_DWORD /d "$4" /f
+"$1/files/bin/wineserver" -w
+echo "controllers: DisableHidraw=$4""#;
+        return Cmd { argv: vec!["bash".into(), "-c".into(), body.into(), "laurel".into(), proton.display().to_string(), pre, key.into(), value.into()], env: vec![], cwd: l.home.clone() };
+    }
+    let body = r#"set -e
+source "$1/env.sh"
+if [ ! -f "$2/system.reg" ]; then echo "the prefix is not made yet: Set up (Status) first"; exit 1; fi
+export WINEPREFIX="$2" WINEDEBUG=-all
+WINESERVER="$WINESERVER_BIN" "$WINE_BIN" reg add "$3" /v DisableHidraw /t REG_DWORD /d "$4" /f
+"$WINESERVER_BIN" -w
+echo "controllers: DisableHidraw=$4""#;
+    Cmd { argv: vec!["bash".into(), "-c".into(), body.into(), "laurel".into(), rt(l).display().to_string(), pre, key.into(), value.into()], env: vec![], cwd: l.home.clone() }
 }
 
 // ----------------------------------------------------------------------------------- patches
@@ -770,6 +820,27 @@ mod tests {
         assert_eq!(deletable(&l, &dir.join("xmem/local/prefix")), None);
         assert_eq!(slug("GE-Proton10-34"), "ge-proton10-34");
         assert_eq!(slug("Proton - Experimental"), "proton-experimental");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_the_controller_setting() {
+        let dir = std::env::temp_dir().join(format!("laurel-pad-test-{}", std::process::id()));
+        let pfx = dir.join("pfx");
+        std::fs::create_dir_all(&pfx).unwrap();
+        let mut l = Laurel { home: dir.clone(), cfg: Default::default() };
+        l.cfg.gpu = "amd".into();
+        l.cfg.prefix = pfx.display().to_string();
+        l.cfg.builds.push(Build { id: "x".into(), kind: "xmem".into(), ..Default::default() });
+        l.cfg.current = "x".into();
+        assert_eq!(ps_xinput_on(&l), None);
+        std::fs::write(pfx.join("system.reg"), "WINE REGISTRY Version 2\n\n[System\\\\CurrentControlSet\\\\Services\\\\winebus] 1700000000\n#time=1\n\"DisableHidraw\"=dword:00000001\n\n[System\\\\Other] 1\n\"DisableHidraw\"=dword:00000000\n").unwrap();
+        assert_eq!(ps_xinput_on(&l), Some(true));
+        std::fs::write(pfx.join("system.reg"), "[System\\\\CurrentControlSet\\\\Services\\\\winebus] 1\n\"Enable SDL\"=dword:00000001\n").unwrap();
+        assert_eq!(ps_xinput_on(&l), Some(false));
+        // as Wine keeps it on disk
+        std::fs::write(pfx.join("system.reg"), "[System\\\\ControlSet001\\\\Services\\\\winebus] 1796070165\n#time=1\n\"DisableHidraw\"=dword:00000001\n").unwrap();
+        assert_eq!(ps_xinput_on(&l), Some(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
