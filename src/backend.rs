@@ -75,6 +75,12 @@ fn own_native_dir(l: &Laurel, b: &Build) -> Option<PathBuf> {
     d.is_dir().then_some(d)
 }
 
+/// The build has a list of the pipelines its runs used (warm --used makes those): a cache that
+/// has only the book (recorded pipelines) gets all of it made instead, or nothing would be.
+pub fn used_list(l: &Laurel, b: &Build) -> bool {
+    std::fs::metadata(l.cache(b).join("pipelines/early-pipelines.txt")).is_ok_and(|m| m.len() > 0)
+}
+
 /// (pipelines known, made ahead, book bytes). Made ahead counts only the build's own folder: a new
 /// build is not credited with another's.
 pub fn pipelines(l: &Laurel, b: &Build) -> (u64, u64, u64) {
@@ -135,7 +141,10 @@ pub fn first_conf(l: &Laurel, root: &Path) {
     if !l.cfg.game_dir.is_empty() {
         text.push_str(&format!("GAME={}\n", sh_quote(&l.cfg.game_dir)));
     }
-    if !system_wine().is_empty() {
+    // GE-Proton 11-15 when it is there (its wineserver is patched), else the system's Wine
+    if let Some(ge) = runtime::ge() {
+        text.push_str(&format!("PROTON={}\n", sh_quote(&ge.display().to_string())));
+    } else if !system_wine().is_empty() {
         text.push_str("USE_SYSTEM_WINE=1\n");
     }
     let _ = std::fs::write(path, text);
@@ -406,6 +415,9 @@ XWIN_ACCEPT_LICENSE=true ./setup.sh"#,
         "shaders" | "warm" => {
             let mut argv = vec![x.join("run.sh").display().to_string(), s(mode)];
             argv.extend(pairs(l, b));
+            if mode == "warm" && !used_list(l, b) {
+                argv.push(s("WARM_ALL=1"));
+            }
             Some(Cmd { argv, env: base_env, cwd: x })
         }
         "play" => {
@@ -425,14 +437,28 @@ fn mangohud_conf(l: &Laurel, b: &Build) -> PathBuf {
     let dir = l.state_dir(b);
     let _ = std::fs::create_dir_all(&dir);
     let conf = dir.join("mangohud.conf");
-    let hud = l.home.join("hud-stats.sh");
-    let rows: String = [("Game", "frame"), ("Work/frame", "load"), ("Draws", "draws")]
-        .iter()
-        .map(|(label, what)| format!("custom_text={label}\nexec={} {what} {}\n", hud.display(), l.logs(b).display()))
-        .collect();
-    let rows = if hud.exists() { rows } else { String::new() };
-    let _ = std::fs::write(&conf, format!("legacy_layout=false\nposition=top-left\nfont_size=22\nbackground_alpha=0.5\nround_corners=8\ntoggle_hud=Shift_R+F12\nfps_sampling_period=1000\nfps\nframetime\nframe_timing\ngpu_stats\ncpu_stats\nram\nvram\n{rows}"));
+    let _ = std::fs::write(&conf, hud_config(&b.hud_level, &l.home.join("hud-stats.sh"), &l.logs(b)));
     conf
+}
+
+/// MangoHud's config for a level of detail. Of the game's own numbers only draws and dropped draws
+/// are shown (Detailed and Full), as two short rows: longer ones did not fit its columns.
+pub fn hud_config(level: &str, stats: &Path, logs: &Path) -> String {
+    let common = "legacy_layout=false\nposition=top-left\nround_corners=8\ntoggle_hud=Shift_R+F12\nfps_sampling_period=500\n";
+    let standard = "fps\nframetime\nframe_timing\ngpu_stats\ncpu_stats\nvram\nram\n";
+    let detailed = "gpu_temp\ngpu_core_clock\ngpu_power\ncpu_temp\ncpu_mhz\nswap\nprocmem\n";
+    let full = "gpu_mem_clock\ngpu_fan\ncore_load\nio_read\nio_write\nwine\nvulkan_driver\nresolution\nshow_fps_limit\nframe_count\n";
+    let game = if stats.exists() {
+        format!("custom_text=Draws\nexec={0} drawn {1}\ncustom_text=Dropped\nexec={0} dropped {1}\n", stats.display(), logs.display())
+    } else {
+        String::new()
+    };
+    match level {
+        "minimal" => format!("{common}font_size=18\nbackground_alpha=0.3\nhorizontal\nhud_compact\nfps\nframetime\n"),
+        "detailed" => format!("{common}font_size=20\nbackground_alpha=0.5\n{standard}{detailed}{game}"),
+        "full" => format!("{common}font_size=20\nbackground_alpha=0.5\n{standard}{detailed}{full}{game}"),
+        _ => format!("{common}font_size=20\nbackground_alpha=0.4\n{standard}"),
+    }
 }
 
 /// Starts the game detached (it outlives Laurel); output to a new log. (child, log)
@@ -662,7 +688,13 @@ pub fn checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
     }
     let built = built_at(&x);
     // xmem's parts in use; those turned off (Runtime) are named
-    let off: Vec<&str> = [("radv", "RADV"), ("vkd3d", "vkd3d-proton"), ("wineserver", "wineserver")].into_iter().filter(|(k, _)| !runtime::xmem_part(l, k)).map(|(_, n)| n).collect();
+    // (the wineserver part only counts with the system's Wine: a Proton brings its own)
+    let system = run_conf(l).lines().any(|x| x.trim() == "USE_SYSTEM_WINE=1");
+    let off: Vec<&str> = [("radv", "RADV"), ("vkd3d", "vkd3d-proton"), ("wineserver", "wineserver")]
+        .into_iter()
+        .filter(|(k, _)| !runtime::xmem_part(l, k) && (*k != "wineserver" || system))
+        .map(|(_, n)| n)
+        .collect();
     let radv_missing = off.contains(&"RADV") && runtime::system_radv().is_none();
     let detail = if own && !built {
         "its own runtime (its patches) is not set up yet".to_string()
@@ -697,10 +729,21 @@ pub fn checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
         } else {
             (false, format!("{ver}: xmem's wineserver is for {}", if server.is_empty() { "an unknown Wine" } else { &server }))
         };
-        out.push(row("wine", ok, "Wine", detail, if ok { "" } else { "Set up" }));
+        // GE-Proton 11-15 is the recommended Wine: offered when it is not the one in use
+        let (detail, action) = match (ok, runtime::ge()) {
+            (true, Some(_)) => (format!("{detail} · GE-Proton 11-15 is recommended"), "Use GE"),
+            (true, None) => (format!("{detail} · GE-Proton 11-15 is recommended"), "Get GE"),
+            _ => (detail, "Set up"),
+        };
+        out.push(row(if action == "Set up" { "wine" } else { "ge" }, ok, "Wine", detail, action));
     } else {
         let proton = conf_value(&conf, "PROTON").and_then(|p| Path::new(&p).file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_else(|| "auto".into());
-        out.push(row("wine", true, "Wine", format!("Proton: {proton}"), ""));
+        if proton.starts_with(runtime::GE) {
+            out.push(row("wine", true, "Wine", format!("Proton: {proton} (its wineserver has xmem's change)"), ""));
+        } else {
+            let action = if runtime::ge().is_some() { "Use GE" } else { "Get GE" };
+            out.push(row("ge", true, "Wine", format!("Proton: {proton} · GE-Proton 11-15 is recommended"), action));
+        }
     }
     let pre = runtime::prefix(l);
     let pok = runtime::prefix_ready(l);
@@ -726,7 +769,14 @@ fn game_and_build(l: &Laurel, b: &Build, out: &mut Vec<CheckRow>) {
     } else {
         "not built yet".into()
     };
-    out.push(row("build", have, "Build", detail, if have { "Rebuild" } else { "Build" }));
+    // the tools a build needs, before it is tried: what to install, not cargo's own advice
+    if !crate::advice::has("cargo") {
+        out.push(row("build", have, "Build", crate::advice::install("cargo"), ""));
+    } else if !crate::advice::has("cargo-xwin") {
+        out.push(row("xwin", have, "Build", "cargo-xwin is not installed (it builds for Windows): Install runs `cargo install --locked cargo-xwin`".into(), "Install"));
+    } else {
+        out.push(row("build", have, "Build", detail, if have { "Rebuild" } else { "Build" }));
+    }
     let sh = have && shaders_ready(l, b);
     let earlier = std::fs::read_dir(l.cache(b).join("shaders")).map(|mut r| r.next().is_some()).unwrap_or(false);
     let (ok, detail) = if sh {
@@ -739,7 +789,11 @@ fn game_and_build(l: &Laurel, b: &Build, out: &mut Vec<CheckRow>) {
     out.push(row("shaders", ok, "Shaders", detail, if sh { "Redo" } else { "Prepare" }));
     let (known, made, book) = pipelines(l, b);
     let detail = if known > 0 { format!("{} of {} made ahead", made.min(known), known) } else if made > 0 { format!("{made} made ahead") } else { "none made ahead".into() };
-    let detail = if book > 0 { format!("{detail} · book {}", util::human(book)) } else { format!("{detail} · nothing recorded") };
+    let detail = match (book > 0, used_list(l, b)) {
+        (true, true) => format!("{detail} · book {}", util::human(book)),
+        (true, false) => format!("{detail} · book {}: Warm makes all of it", util::human(book)),
+        _ => format!("{detail} · nothing recorded"),
+    };
     out.push(row("warm", made > 0 || book == 0, "Pipelines", detail, if book > 0 { "Warm" } else { "" }));
 }
 
@@ -752,9 +806,10 @@ fn nv_checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
     let umu = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("umu-run").is_file()));
     let via = if umu { "umu-run" } else { "proton run (umu-launcher is the usual way)" };
     match runtime::nv_proton(l) {
-        Some(p) if runtime::nvidia(l) && runtime::cachyos(&p) => out.push(row("proton", false, "Proton", format!("{}: crashed in NVIDIA's shader compiler before; Proton Experimental is safer (Runtime)", p.file_name().unwrap_or_default().to_string_lossy()), "")),
-        Some(p) => out.push(row("proton", true, "Proton", format!("{} · {via}", p.file_name().unwrap_or_default().to_string_lossy()), "")),
-        None => out.push(row("proton", false, "Proton", "none installed: install Proton Experimental in Steam".into(), "")),
+        Some(p) if runtime::nvidia(l) && runtime::cachyos(&p) => out.push(row("ge", false, "Proton", format!("{}: crashed in NVIDIA's shader compiler before; GE-Proton 11-15 is the default", p.file_name().unwrap_or_default().to_string_lossy()), if runtime::ge().is_some() { "Use GE" } else { "Get GE" })),
+        Some(p) if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(runtime::GE)) => out.push(row("proton", true, "Proton", format!("{} · {via}", p.file_name().unwrap_or_default().to_string_lossy()), "")),
+        Some(p) => out.push(row("ge", true, "Proton", format!("{} · {via} · GE-Proton 11-15 is recommended", p.file_name().unwrap_or_default().to_string_lossy()), if runtime::ge().is_some() { "Use GE" } else { "Get GE" })),
+        None => out.push(row("ge", false, "Proton", "none installed: Get GE downloads GE-Proton 11-15".into(), "Get GE")),
     }
     let dxc = runtime::dxc_ready(l);
     out.push(row("dxc", dxc, "Compiler", if dxc { "DirectX shader compiler in place".into() } else { "the DirectX shader compiler is needed".into() }, if dxc { "" } else { "Get" }));

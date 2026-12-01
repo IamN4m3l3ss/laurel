@@ -6,6 +6,7 @@ use crate::util::read;
 const PATCHES: &[(&str, &str)] = &[
     ("pipeline-book.patch", include_str!("../assets/patches/xmem/pipeline-book.patch")),
     ("start-warm.patch", include_str!("../assets/patches/xmem/start-warm.patch")),
+    ("warm-all.patch", include_str!("../assets/patches/xmem/warm-all.patch")),
 ];
 const HUD: &str = include_str!("../assets/hud-stats.sh");
 

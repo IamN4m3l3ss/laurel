@@ -4,6 +4,7 @@ mod cleanup;
 mod firstrun;
 mod model;
 mod options;
+mod advice;
 mod presets;
 mod runtime;
 mod saves;
@@ -37,6 +38,7 @@ enum Async {
     Removed(String, Result<(), String>),
     PatchFile(PathBuf),
     PrefixRemoved(String, Result<(), String>),
+    Notice(String),
 }
 
 struct State {
@@ -83,6 +85,8 @@ struct State {
     /// The prefix manager's rows (path by row) and sizes (counted once per opening of Runtime).
     prefix_rows: Vec<PathBuf>,
     prefix_sizes: HashMap<PathBuf, u64>,
+    /// The command that installs what is missing (the banner's Copy).
+    deps_cmd: String,
 }
 
 type S = Rc<RefCell<State>>;
@@ -391,6 +395,67 @@ fn runtime_note(l: &Laurel, b: &Build) -> String {
     }
 }
 
+/// The plain path's Proton changes: it gets a prefix of its own (Proton makes it at the next start);
+/// the old one stays for changing back.
+fn set_proton(st: &mut State, p: &Path) {
+    let (old, cur) = (runtime::wine_label(&st.l), runtime::prefix(&st.l).display().to_string());
+    st.l.cfg.prefix_wine.entry(cur).or_insert(old);
+    st.l.cfg.nv_proton = p.display().to_string();
+    st.l.cfg.nv_prefix.clear();
+    let (made, name) = (runtime::prefix(&st.l).display().to_string(), runtime::wine_label(&st.l));
+    st.l.cfg.prefix_wine.entry(made).or_insert(name);
+    st.l.save();
+    st.flash("Proton changed: it gets a prefix of its own; the old one is kept", true);
+}
+
+/// The runtime's Wine changes (None: the system's): it moves to a prefix made with the new Wine
+/// (the one made before, else a new one); the old prefix stays for changing back.
+fn set_wine(st: &mut State, proton: Option<PathBuf>) {
+    let (old, cur) = (runtime::wine_label(&st.l), runtime::prefix(&st.l).display().to_string());
+    st.l.cfg.prefix_wine.entry(cur).or_insert(old);
+    match &proton {
+        None => {
+            backend::set_conf(&st.l, "PROTON", None);
+            backend::set_conf(&st.l, "USE_SYSTEM_WINE", Some("1"));
+        }
+        Some(p) => {
+            backend::set_conf(&st.l, "USE_SYSTEM_WINE", None);
+            backend::set_conf(&st.l, "PROTON", Some(&p.display().to_string()));
+        }
+    }
+    // a build's own runtime keeps its one prefix
+    if runtime::kind_cur(&st.l) != runtime::Kind::Xmem {
+        st.flash("Wine changed: run Set up (Status) to make its prefix", true);
+        return;
+    }
+    let wine = runtime::wine_label(&st.l);
+    match runtime::prefix_for_wine(&st.l, &wine) {
+        Some(p) => {
+            st.l.cfg.prefix = if p == st.l.xmem().join("local/prefix") { String::new() } else { p.display().to_string() };
+            st.flash(&format!("{wine}: back to its prefix ({})", util::tilde(&p)), true);
+        }
+        None => {
+            let dir = runtime::wine_prefix_dir(&st.l).display().to_string();
+            st.enqueue("prefix", &dir);
+            start_next(st);
+            st.flash(&format!("{wine}: making a prefix for it; the old one is kept"), true);
+        }
+    }
+    st.l.save();
+}
+
+/// GE-Proton 11-15 for the current build: chosen when installed, else downloaded (then chosen).
+fn use_ge(st: &mut State) {
+    match runtime::ge() {
+        Some(ge) if runtime::plain(&st.l) => set_proton(st, &ge),
+        Some(ge) => set_wine(st, Some(ge)),
+        None => {
+            st.enqueue("ge", "");
+            start_next(st);
+        }
+    }
+}
+
 fn runtime_groups(st: &mut State) -> Vec<Group> {
     let l = &st.l;
     let nv = runtime::nvidia(l);
@@ -420,7 +485,7 @@ fn runtime_groups(st: &mut State) -> Vec<Group> {
             for (key, label, off) in [
                 ("radv", "Patched RADV", if runtime::system_radv().is_some() { "off: the system's RADV" } else { "off needs the system's RADV (vulkan-radeon)" }),
                 ("vkd3d", "Patched vkd3d-proton", if runtime::stock_vkd3d().is_some() { "off: Proton's own, in a prefix of its own" } else { "off needs a Proton with vkd3d-proton" }),
-                ("wineserver", "Patched wineserver", "off: Wine's own (it is only used with System Wine)"),
+                ("wineserver", "Patched wineserver", "off by default: GE-Proton 11-15's has the change; only used with System Wine"),
             ] {
                 let mut t = opt(&format!("r:part:{key}"), label, off.into(), 0);
                 t.on = runtime::xmem_part(l, key);
@@ -433,7 +498,7 @@ fn runtime_groups(st: &mut State) -> Vec<Group> {
     let protons = backend::protons();
     let wine = if plain {
         let cur = runtime::nv_proton(l);
-        let mut w = opt("r:nvproton", "Proton", if nv && cur.as_ref().is_some_and(|p| runtime::cachyos(p)) { "proton-cachyos crashed in NVIDIA's shader compiler before: Proton Experimental is safer".into() } else { "for every build".into() }, 1);
+        let mut w = opt("r:nvproton", "Proton", if nv && cur.as_ref().is_some_and(|p| runtime::cachyos(p)) { "proton-cachyos crashed in NVIDIA's shader compiler before: GE-Proton 11-15 is the default".into() } else { "for every build".into() }, 1);
         w.choices = model(protons.iter().map(|p| ss(p.file_name().unwrap_or_default().to_string_lossy())).collect());
         w.index = cur.and_then(|c| protons.iter().position(|p| *p == c)).unwrap_or(0) as i32;
         w
@@ -684,6 +749,18 @@ fn refresh_checks(app: &App, st: &mut State) {
         .map(|c| Check { key: ss(c.key), ok: c.ok, title: ss(c.title), detail: ss(c.detail), action: ss(c.action) })
         .collect();
     app.set_checks(model(rows));
+    // what is not installed: required first (setup and building fail without it), then optional
+    let (need, want) = advice::missing(&st.l, &b);
+    let note = match (need.is_empty(), want.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!("Not installed, needed: {}", need.join(", ")),
+        (true, false) => format!("Not installed, for your settings: {}", want.join(", ")),
+        (false, false) => format!("Not installed, needed: {} · for your settings: {}", need.join(", "), want.join(", ")),
+    };
+    st.deps_cmd = advice::install_all(&need.iter().chain(want.iter()).copied().collect::<Vec<_>>());
+    app.set_deps_note(ss(note));
+    app.set_deps_cmd(ss(&st.deps_cmd));
+    app.set_deps_needed(!need.is_empty());
     let ups = st.updates.lock().unwrap().clone();
     let mut parts = vec![];
     if let Some(v) = &st.restart_ready {
@@ -887,6 +964,8 @@ fn start_next(st: &mut State) {
         "dxc" => Some(runtime::dxc_command(l)),
         "patches" => runtime::patches_command(l, &id),
         "splitcache" => backend::split_cache_command(l),
+        "ge" => Some(runtime::ge_command()),
+        "xwin" => Some(backend::Cmd { argv: vec!["cargo".into(), "install".into(), "--locked".into(), "cargo-xwin".into()], env: vec![], cwd: l.home.clone() }),
         "getxmem" => Some(backend::Cmd { argv: vec!["git".into(), "clone".into(), "--progress".into(), model::XMEM_URL.into(), l.home.join("xmem").display().to_string()], env: vec![], cwd: l.home.clone() }),
         "pull" => l.cfg.builds.iter().find(|b| b.id == id).map(|b| backend::Cmd {
             argv: vec![
@@ -985,6 +1064,7 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
                     st.l.save();
                 }
             }
+            "ge" => use_ge(st),
             "splitcache" => {
                 // pipelines made ahead, counted again in each build's own cache
                 for b in st.l.cfg.builds.clone() {
@@ -993,8 +1073,9 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
                 st.flash("Every build has its own shader and pipeline cache now", true);
             }
             "patches" => {
-                // the patched repo is built again
-                if let Some(b) = st.l.cfg.builds.iter().find(|b| (id == "xmem" && b.kind == "xmem") || b.id == id) {
+                // the patched repo is built again, unless its patches change scripts only (run.sh)
+                let code = runtime::patches(&st.l, &id).iter().filter(|p| p.on).any(|p| runtime::touches_code(&runtime::patch_dir(&st.l, &id).join(&p.name)));
+                if let Some(b) = st.l.cfg.builds.iter().find(|b| code && ((id == "xmem" && b.kind == "xmem") || b.id == id)) {
                     let bid = b.id.clone();
                     st.queue.push_front(("build".into(), bid));
                 }
@@ -1013,6 +1094,12 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
                 }
             }
             _ => {}
+        }
+    }
+    // a failure people meet (a tool missing, no network …): what to do, not the job's last line
+    if !ok && message != "cancelled" {
+        if let Some(a) = advice::explain(&st.job_last) {
+            message = a;
         }
     }
     let label = format!("{}: {message}", tasks::title(&mode));
@@ -1081,6 +1168,10 @@ fn pick(st: &State, title: &str, dir: bool, then: fn(PathBuf) -> Async) {
         c.args(["--file-selection", &format!("--title={title}")]);
         if dir {
             c.arg("--directory");
+        }
+        if !advice::has("zenity") {
+            q.lock().unwrap().push_back(Async::Notice(format!("Choosing a folder needs zenity: {}", advice::install("zenity"))));
+            return;
         }
         if let Ok(out) = c.output() {
             let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1245,6 +1336,7 @@ fn tick(app: &App, st: &mut State) {
                 st.leftovers_note = if v.is_empty() { "Nothing to clean up.".into() } else { format!("{} things, {} in all. Remove each with its button.", v.len(), util::human(total)) };
                 st.leftovers = v;
             }
+            Async::Notice(text) => st.flash(&text, false),
             Async::PrefixRemoved(label, r) => {
                 match r {
                     Ok(()) => st.flash(&format!("Deleted {label}"), true),
@@ -1507,16 +1599,8 @@ fn wire(app: &App, s: &S) {
                 st.flash(if i == 1 { "NVIDIA: builds run on Proton (Status shows what is needed)" } else { "AMD: builds run on xmem (Status shows what is needed)" }, true);
             }
             "r:nvproton" => {
-                if let Some(p) = backend::protons().get(i as usize) {
-                    let (old, cur) = (runtime::wine_label(&st.l), runtime::prefix(&st.l).display().to_string());
-                    st.l.cfg.prefix_wine.entry(cur).or_insert(old);
-                    st.l.cfg.nv_proton = p.display().to_string();
-                    // each Proton has its own prefix (made by Proton at the next start); the old one stays
-                    st.l.cfg.nv_prefix.clear();
-                    let made = runtime::prefix(&st.l).display().to_string();
-                    let name = runtime::wine_label(&st.l);
-                    st.l.cfg.prefix_wine.entry(made).or_insert(name);
-                    st.flash("Proton changed: it gets a prefix of its own; the old one is kept", true);
+                if let Some(p) = backend::protons().get(i as usize).cloned() {
+                    set_proton(st, &p);
                 }
             }
             "r:buildruntime" => {
@@ -1546,37 +1630,7 @@ fn wire(app: &App, s: &S) {
         }
         st.l.save();
         if id.as_str() == "g:wine" || id.as_str() == "r:wine" {
-            // the prefix in use is kept for the Wine it was made with
-            let (old, cur) = (runtime::wine_label(&st.l), runtime::prefix(&st.l).display().to_string());
-            st.l.cfg.prefix_wine.entry(cur).or_insert(old);
-            let protons = backend::protons();
-            if i == 0 {
-                backend::set_conf(&st.l, "PROTON", None);
-                backend::set_conf(&st.l, "USE_SYSTEM_WINE", Some("1"));
-            } else if let Some(p) = protons.get(i as usize - 1) {
-                backend::set_conf(&st.l, "USE_SYSTEM_WINE", None);
-                backend::set_conf(&st.l, "PROTON", Some(&p.display().to_string()));
-            }
-            // a prefix of the new Wine: the one made with it before, else a new one (xmem's runtime;
-            // a build's own runtime keeps its one prefix)
-            if runtime::kind_cur(&st.l) == runtime::Kind::Xmem {
-                let wine = runtime::wine_label(&st.l);
-                match runtime::prefix_for_wine(&st.l, &wine) {
-                    Some(p) => {
-                        st.l.cfg.prefix = if p == st.l.xmem().join("local/prefix") { String::new() } else { p.display().to_string() };
-                        st.flash(&format!("{wine}: back to its prefix ({})", util::tilde(&p)), true);
-                    }
-                    None => {
-                        let dir = runtime::wine_prefix_dir(&st.l).display().to_string();
-                        st.enqueue("prefix", &dir);
-                        start_next(st);
-                        st.flash(&format!("{wine}: making a prefix for it; the old one is kept"), true);
-                    }
-                }
-                st.l.save();
-            } else {
-                st.flash("Wine changed: run Set up (Status) to make its prefix", true);
-            }
+            set_wine(st, if i == 0 { None } else { backend::protons().get(i as usize - 1).cloned() });
         }
         if let Some(d) = options::def(&id) {
             if let Kind::Choice(list) = d.kind {
@@ -1692,6 +1746,24 @@ fn wire(app: &App, s: &S) {
                 st.enqueue("prefix", &p);
             }
             "dxc" => st.enqueue("dxc", &cur),
+            "xwin" => st.enqueue("xwin", &cur),
+            "ge" => use_ge(st),
+            "copydeps" => {
+                // wl-copy on Wayland, xclip on X11; else the command is shown to copy by hand
+                let cmd = st.deps_cmd.clone();
+                let copied = [("wl-copy", vec![]), ("xclip", vec!["-selection", "clipboard"])].into_iter().any(|(prog, args)| {
+                    advice::has(prog)
+                        && std::process::Command::new(prog).args(args).stdin(std::process::Stdio::piped()).spawn().is_ok_and(|mut c| {
+                            use std::io::Write;
+                            c.stdin.take().is_some_and(|mut i| i.write_all(cmd.as_bytes()).is_ok()) && c.wait().is_ok_and(|s| s.success())
+                        })
+                });
+                if copied {
+                    st.flash("Copied: paste it in a terminal and run it, then come back", true);
+                } else {
+                    st.flash(&format!("Run in a terminal: {cmd}"), true);
+                }
+            }
             "nvbuild" => st.enqueue("clone", runtime::NVIDIA_FORK),
             "build" | "shaders" | "warm" => {
                 let id = st.build().map(|b| b.id).unwrap_or(cur);
@@ -1988,6 +2060,7 @@ fn new_state() -> State {
         patch_target: String::new(),
         prefix_rows: vec![],
         prefix_sizes: HashMap::new(),
+        deps_cmd: String::new(),
         leftovers: vec![],
         leftovers_note: "Look for old logs, crash dumps, what removed builds left, and old setups' prefixes and folders.".into(),
     }
@@ -2078,6 +2151,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let s: S = Rc::new(RefCell::new(new_state()));
         wire(&app, &s);
         win.set_size(slint::PhysicalSize::new(w as u32, h as u32));
+        app.set_app_version(ss(selfupdate::current()));
         app.set_sheet(ss(args.get(3).cloned().unwrap_or_default()));
         if args.get(3).map(String::as_str) == Some("gpu") {
             ask_gpu(&app, &s.borrow(), true);
@@ -2122,13 +2196,20 @@ fn main() -> Result<(), slint::PlatformError> {
     theme::apply(&app.global::<Theme>(), &theme::load());
     let s: S = Rc::new(RefCell::new(new_state()));
     wire(&app, &s);
+    app.set_app_version(ss(selfupdate::current()));
     refresh(&app, &mut s.borrow_mut());
     ask_gpu(&app, &s.borrow(), false);
     // once, after an update from a version with one shared cache: each build gets its own first
     {
         let mut st = s.borrow_mut();
         if st.l.shared_cache().is_some() {
-            st.queue.push_front(("splitcache".into(), String::new()));
+            st.queue.push_back(("splitcache".into(), String::new()));
+        }
+        // a patch Laurel ships, turned on and not in xmem yet (new in this version): applied now
+        if runtime::xmem_patches_pending(&st.l) {
+            st.queue.push_back(("patches".into(), "xmem".into()));
+        }
+        if !st.queue.is_empty() {
             start_next(&mut st);
         }
     }

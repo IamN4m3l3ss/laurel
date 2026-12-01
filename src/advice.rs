@@ -1,0 +1,227 @@
+//! What to do when something is missing or a job fails: a job's output is read for the failures
+//! people meet (a tool not installed, a Rust toolchain or target missing, no network, too little
+//! memory …) and the message says what to run or click, for this PC's package manager.
+use std::path::PathBuf;
+
+/// Where programs installed per user live: a menu launch's PATH often lacks them (rustup's cargo
+/// and what `cargo install` puts in ~/.cargo/bin).
+pub fn user_bins() -> Vec<PathBuf> {
+    let h = crate::util::home();
+    vec![h.join(".cargo/bin"), h.join(".local/bin")]
+}
+
+/// PATH with the per-user program folders added (jobs run with it, so a menu launch finds cargo).
+pub fn path() -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    for d in user_bins() {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
+}
+
+pub fn has(program: &str) -> bool {
+    std::env::split_paths(&path()).any(|d| d.join(program).is_file())
+}
+
+/// This PC's package manager: (install command, which distro family).
+fn manager() -> Option<(&'static str, &'static str)> {
+    [("pacman", "sudo pacman -S --needed", "arch"), ("apt", "sudo apt install", "debian"), ("dnf", "sudo dnf install", "fedora"), ("zypper", "sudo zypper install", "suse")]
+        .into_iter()
+        .find(|(bin, _, _)| std::path::Path::new("/usr/bin").join(bin).is_file())
+        .map(|(_, cmd, family)| (cmd, family))
+}
+
+/// The package that has a program, per distro family (arch, debian, fedora, suse).
+fn package(program: &str, family: &str) -> Option<&'static str> {
+    let row: [&str; 4] = match program {
+        "cargo" | "rustup" | "rustc" => ["rustup", "rustup", "rustup", "rustup"],
+        "lld-link" | "ld.lld" | "lld" => ["lld", "lld", "lld", "lld"],
+        "clang" | "clang-cl" => ["clang", "clang", "clang", "clang"],
+        "ninja" => ["ninja", "ninja-build", "ninja-build", "ninja"],
+        "meson" => ["meson", "meson", "meson", "meson"],
+        "glslangValidator" | "glslang" => ["glslang", "glslang-tools", "glslang", "glslang-devel"],
+        "x86_64-w64-mingw32-gcc" | "x86_64-w64-mingw32-strip" => ["mingw-w64-gcc", "gcc-mingw-w64-x86-64", "mingw64-gcc", "mingw64-cross-gcc"],
+        "flex" => ["flex", "flex", "flex", "flex"],
+        "bison" => ["bison", "bison", "bison", "bison"],
+        "python3" | "python" => ["python", "python3", "python3", "python3"],
+        "git" => ["git", "git", "git", "git"],
+        "curl" => ["curl", "curl", "curl", "curl"],
+        "unzip" => ["unzip", "unzip", "unzip", "unzip"],
+        "zenity" => ["zenity", "zenity", "zenity", "zenity"],
+        "umu-run" => ["umu-launcher", "umu-launcher", "umu-launcher", "umu-launcher"],
+        "wine" | "wineserver" => ["wine", "wine", "wine", "wine"],
+        "gamescope" => ["gamescope", "gamescope", "gamescope", "gamescope"],
+        "mangohud" => ["mangohud", "mangohud", "mangohud", "mangohud"],
+        "make" => ["make", "make", "make", "make"],
+        "xz" => ["xz", "xz-utils", "xz", "xz"],
+        "patch" => ["patch", "patch", "patch", "patch"],
+        "tar" => ["tar", "tar", "tar", "tar"],
+        "pkg-config" => ["pkgconf", "pkg-config", "pkgconf", "pkg-config"],
+        _ => return None,
+    };
+    let i = ["arch", "debian", "fedora", "suse"].iter().position(|f| *f == family)?;
+    Some(row[i])
+}
+
+/// "X is not installed: run …" for a program, the way this PC installs it.
+pub fn install(program: &str) -> String {
+    match program {
+        "cargo-xwin" | "xwin" => return "cargo-xwin is not installed. Run `cargo install --locked cargo-xwin` in a terminal (or press Install on the Build row), then build again.".into(),
+        "cargo" | "rustc" | "rustup" => {
+            let pkg = manager().map(|(cmd, f)| format!("`{cmd} {}`, then ", package("rustup", f).unwrap_or("rustup"))).unwrap_or_else(|| "rustup (https://rustup.rs), then ".into());
+            return format!("Rust is not installed. Install it with {pkg}`rustup default stable` in a terminal, and start Laurel again.");
+        }
+        _ => {}
+    }
+    match manager().and_then(|(cmd, f)| package(program, f).map(|p| (cmd, p))) {
+        Some((cmd, pkg)) => format!("{program} is not installed. Run `{cmd} {pkg}` in a terminal, then try again."),
+        None => format!("{program} is not installed. Install it with your distribution's package manager, then try again."),
+    }
+}
+
+/// The programs this build's way of running needs that are not installed: (required, optional).
+/// Required: what building, setting up and running need; optional: what a setting you chose uses
+/// (gamescope, MangoHud, folder pickers, umu-run).
+pub fn missing(l: &crate::model::Laurel, b: &crate::model::Build) -> (Vec<&'static str>, Vec<&'static str>) {
+    use crate::runtime::{self, Kind};
+    let mut need: Vec<&'static str> = vec!["git", "curl", "unzip", "tar", "cargo", "cargo-xwin"];
+    let mut want: Vec<&'static str> = vec!["zenity"];
+    match runtime::kind(l, b) {
+        Kind::Xmem | Kind::Own => {
+            // xmem's setup.sh: its patched Mesa (meson, ninja, glslang), vkd3d-proton (mingw), the
+            // Windows build (clang, lld), Wine's server (flex, bison, make)
+            need.extend(["python3", "meson", "ninja", "glslangValidator", "clang", "lld-link", "x86_64-w64-mingw32-gcc", "make", "flex", "bison", "patch", "xz"]);
+            if crate::backend::run_conf(l).lines().any(|x| x.trim() == "USE_SYSTEM_WINE=1") {
+                need.push("wine");
+            }
+        }
+        Kind::Plain => want.push("umu-run"),
+    }
+    if b.display == "gamescope" {
+        want.push("gamescope");
+    }
+    if b.hud {
+        want.push("mangohud");
+    }
+    let absent = |v: Vec<&'static str>| v.into_iter().filter(|p| !has(p)).collect::<Vec<_>>();
+    (absent(need), absent(want))
+}
+
+/// One line that installs them all: the distribution's packages, then cargo-xwin (cargo's own).
+pub fn install_all(programs: &[&str]) -> String {
+    let mut pkgs: Vec<&str> = vec![];
+    let mut after: Vec<String> = vec![];
+    let fam = manager();
+    for p in programs {
+        match *p {
+            "cargo-xwin" => after.push("cargo install --locked cargo-xwin".into()),
+            "cargo" => {
+                if let Some((_, f)) = fam {
+                    pkgs.push(package("rustup", f).unwrap_or("rustup"));
+                }
+                after.insert(0, "rustup default stable".into());
+            }
+            other => {
+                if let Some(pkg) = fam.and_then(|(_, f)| package(other, f)) {
+                    if !pkgs.contains(&pkg) {
+                        pkgs.push(pkg);
+                    }
+                }
+            }
+        }
+    }
+    let mut parts = vec![];
+    if let (Some((cmd, _)), false) = (fam, pkgs.is_empty()) {
+        parts.push(format!("{cmd} {}", pkgs.join(" ")));
+    }
+    parts.extend(after);
+    parts.join(" && ")
+}
+
+/// What a failed job's output says to do, when it is one of the failures people meet.
+pub fn explain(lines: &[String]) -> Option<String> {
+    let text = lines.join("\n");
+    let find = |re: &str| regex::Regex::new(re).unwrap().captures(&text).map(|c| c.get(1).map(|m| m.as_str().to_string()).unwrap_or_default());
+    // cargo's own "no such command: `xwin`" (it then suggests `cargo search`)
+    if let Some(sub) = find(r"no such command: `([\w-]+)`") {
+        return Some(if sub == "xwin" { install("cargo-xwin") } else { format!("cargo-{sub} is not installed. Run `cargo install --locked cargo-{sub}` in a terminal, then try again.") });
+    }
+    if let Some(prog) = find(r"(?m)(?:^|: )([\w.+-]+): command not found") {
+        return Some(install(&prog));
+    }
+    if let Some(prog) = find(r#"(?:linker|program|tool) `([\w.+-]+)` not found"#) {
+        return Some(install(&prog));
+    }
+    if let Some(tc) = find(r"toolchain '([^']+)' is not installed") {
+        let short = tc.trim_end_matches("-x86_64-unknown-linux-gnu");
+        return Some(format!("The Rust toolchain this build needs is not installed. Run `rustup toolchain install {short}` in a terminal, then build again."));
+    }
+    if text.contains("target may not be installed") || text.contains("can't find crate for `core`") || text.contains("can't find crate for `std`") {
+        return Some("Rust cannot build for Windows yet. Run `rustup target add x86_64-pc-windows-msvc` in a terminal, then build again.".into());
+    }
+    if text.contains("Could not resolve host") || text.contains("Temporary failure in name resolution") || text.contains("Network is unreachable") {
+        return Some("No connection to the internet (or to GitHub). Check your network, then try again.".into());
+    }
+    if text.contains("Repository not found") || text.contains("repository '") && text.contains("' not found") {
+        return Some("That repository does not exist or is private. Check the address (it should open in a browser), then add it again.".into());
+    }
+    if let Some(mib) = find(r"not enough free memory: (\d+) MiB available") {
+        return Some(format!("Too little free memory ({mib} MiB). Close other programs (browsers, other games), then try again."));
+    }
+    if text.contains("no game: write GAME=") {
+        return Some("No game folder is set. Choose it under Builds → Game folder, then try again.".into());
+    }
+    if text.contains("not built yet: run") && text.contains("setup.sh") {
+        return Some("The runtime is not set up yet. Press Set up on the Runtime row in Status, then try again.".into());
+    }
+    if text.contains("is not the file expected") {
+        return Some("A download came out damaged. Try again; if it keeps happening, the file on the server has changed.".into());
+    }
+    if text.contains("No space left on device") {
+        return Some("The disk is full. Free some space (Clean up shows old logs and caches), then try again.".into());
+    }
+    if text.contains("could not compile") || text.contains("error[E") {
+        return Some("The build's code does not compile as it is now (its authors may be in the middle of a change). Pull again later, or pick another build; Logs → Jobs has the details.".into());
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(s: &str) -> Vec<String> {
+        s.lines().map(String::from).collect()
+    }
+
+    #[test]
+    fn one_line_installs_all() {
+        let line = install_all(&["ninja", "cargo-xwin", "flex", "lld-link"]);
+        assert!(line.ends_with("cargo install --locked cargo-xwin"), "{line}");
+        if manager().is_some() {
+            assert!(line.contains("flex") && line.contains("lld"), "{line}");
+        }
+        assert_eq!(install_all(&[]), "");
+    }
+
+    #[test]
+    fn says_what_to_run() {
+        let xwin = lines("error: no such command: `xwin`\n\n\tView all installed commands with `cargo --list`\n\tFind a package to install `xwin` with `cargo search cargo-xwin`");
+        assert!(explain(&xwin).unwrap().contains("cargo install --locked cargo-xwin"));
+        let missing = lines("laurel: line 1: ninja: command not found");
+        assert!(explain(&missing).unwrap().starts_with("ninja is not installed"));
+        let cargo = lines("laurel: line 1: cargo: command not found");
+        assert!(explain(&cargo).unwrap().contains("rustup default stable"));
+        let tc = lines("error: toolchain 'nightly-2026-11-01-x86_64-unknown-linux-gnu' is not installed");
+        assert!(explain(&tc).unwrap().contains("rustup toolchain install nightly-2026-11-01`"));
+        let target = lines("error[E0463]: can't find crate for `core`\n  = note: the `x86_64-pc-windows-msvc` target may not be installed");
+        assert!(explain(&target).unwrap().contains("rustup target add x86_64-pc-windows-msvc"));
+        let net = lines("fatal: unable to access 'https://github.com/x/y/': Could not resolve host: github.com");
+        assert!(explain(&net).unwrap().starts_with("No connection"));
+        let mem = lines("not enough free memory: 5000 MiB available");
+        assert!(explain(&mem).unwrap().contains("5000 MiB"));
+        assert_eq!(explain(&lines("something else went wrong")), None);
+    }
+}

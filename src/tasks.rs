@@ -24,6 +24,12 @@ pub struct Job {
 pub fn title(mode: &str) -> &'static str {
     match mode {
         "setup" => "Setting up the runtime",
+        "xwin" => "Installing cargo-xwin",
+        "ge" => "Getting GE-Proton 11-15",
+        "splitcache" => "Giving every build its own cache",
+        "prefix" => "Making the prefix",
+        "dxc" => "Getting the shader compiler",
+        "patches" => "Applying patches",
         "update" => "Updating",
         "clone" => "Downloading the repo",
         "build" => "Building",
@@ -50,6 +56,8 @@ impl Job {
             let spawned = Command::new("bash")
                 .args(["-c", r#""$@" 2>&1"#, "laurel"])
                 .args(&cmd.argv)
+                // a menu launch's PATH lacks ~/.cargo/bin: cargo and cargo-xwin are found anyway
+                .env("PATH", crate::advice::path())
                 .envs(cmd.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                 .current_dir(&cmd.cwd)
                 .stdin(Stdio::null())

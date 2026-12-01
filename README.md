@@ -25,7 +25,8 @@ Build, run and switch between game builds on Linux, on AMD or NVIDIA.
 - **Saves:** one set shared by every build, with import, backup, export and restore.
 - **Live theming:** follows your Qt colour scheme through qtengine, so matugen and caelestia
   wallpaper colours apply, and changes with your wallpaper.
-- **Extras:** gamescope, MangoHud, FSR 4 upscaling and lsfg-vk frame generation.
+- **Extras:** gamescope, MangoHud (minimal to full detail), FSR 4 upscaling and lsfg-vk frame
+  generation.
 - **Clean up:** finds old logs, crash dumps and leftovers, with their sizes.
 - **Updates itself:** the AppImage from the newest release, or a git checkout by pulling and building
   again; the new version starts when you press Restart.
@@ -55,14 +56,13 @@ cd laurel
 1. **Pick your graphics card.**
 2. **Builds → Game folder:** choose your own copy of the game.
 3. **AMD:** **Status → Get xmem**, then **Set up**: downloads the runtime and builds its patched Mesa
-   (RADV), vkd3d-proton and Wine server. This takes a while, once.
-   **NVIDIA:** **Status → Get one** fetches an NVIDIA build, and **Get** the shader compiler. Install
-   Proton Experimental in Steam and `umu-launcher`.
+   (RADV) and vkd3d-proton. This takes a while, once.
+   **NVIDIA:** **Status → Get one** fetches an NVIDIA build, and **Get** the shader compiler.
 4. **Play.**
 
-Building needs `git curl unzip rustup` (and `cargo-xwin`, which accepts Microsoft's SDK license). The
-AMD runtime also needs `python3 ninja glslang clang lld mingw-w64-gcc make flex bison` and Wine.
-gamescope, MangoHud and zenity are optional.
+GE-Proton 11-15 is the default Wine on both (**Get GE** in Status downloads it). Status lists any
+program that is missing, with the one command that installs them all (**Copy**), and a job that
+fails says what to do about it.
 
 ![Runtime panel](assets/runtime.png)
 

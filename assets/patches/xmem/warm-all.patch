@@ -1,0 +1,12 @@
+--- a/run.sh
++++ b/run.sh
+@@ -62,7 +62,8 @@
+ cd "$root"
+ case "$mode" in
+   shaders) args=(shaders "$(win "$GAME/shaders.rpf")");;
+-  warm) args=(warm --used);;
++  # WARM_ALL=1: every pipeline the book holds (a build's cache with no list of used ones yet)
++  warm) if [ "${WARM_ALL:-0}" = 1 ]; then args=(warm); else args=(warm --used); fi;;
+   play) args=(run "$(win "$GAME/game_scarlett_master.exe")" --execute --console "${CONSOLE:-series-x}");;
+ esac
+ exec systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \

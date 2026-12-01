@@ -36,6 +36,8 @@ pub struct Build {
     pub gs_size: String,
     pub gs_refresh: u32,
     pub hud: bool,
+    /// How much MangoHud shows: "minimal", "standard" (also when empty), "detailed" or "full".
+    pub hud_level: String,
     pub mute: bool,
     pub fg: u32,
     pub values: BTreeMap<String, String>,
@@ -58,6 +60,7 @@ impl Default for Build {
             gs_size: "2560x1440".into(),
             gs_refresh: 240,
             hud: true,
+            hud_level: String::new(),
             mute: false,
             fg: 1,
             values: BTreeMap::new(),
@@ -90,6 +93,8 @@ pub struct Config {
     pub amd_runtime: String,
     /// xmem's parts turned off: "radv", "vkd3d", "wineserver".
     pub xmem_off: Vec<String>,
+    /// Defaults applied once (so turning one back on sticks): "wineserver-off".
+    pub defaults_applied: Vec<String>,
     /// Patches turned off, as "<target>/<file>" (target: "xmem" or a build's id).
     pub patches_off: Vec<String>,
     /// The Wine (or Proton) each prefix was made with, by path: a Wine change goes to a prefix of its
@@ -116,6 +121,7 @@ impl Default for Config {
             nv_proton: String::new(),
             amd_runtime: String::new(),
             xmem_off: vec![],
+            defaults_applied: vec![],
             patches_off: vec![],
             prefix_wine: BTreeMap::new(),
             notes: BTreeMap::new(),
@@ -135,8 +141,17 @@ impl Laurel {
             let _ = std::fs::create_dir_all(home.join(d));
         }
         let cfg: Config = serde_json::from_str(&read(home.join("laurel.json"))).unwrap_or_default();
-        let l = Laurel { home, cfg };
+        let mut l = Laurel { home, cfg };
         l.move_old_cache();
+        // xmem's patched wineserver is off by default: GE-Proton 11-15 (the default Wine) has the same
+        // change in its own. Once, for setups from before too (turning it on again sticks).
+        if !l.cfg.defaults_applied.iter().any(|d| d == "wineserver-off") {
+            if !l.cfg.xmem_off.iter().any(|p| p == "wineserver") {
+                l.cfg.xmem_off.push("wineserver".into());
+            }
+            l.cfg.defaults_applied.push("wineserver-off".into());
+            l.save();
+        }
         l
     }
 

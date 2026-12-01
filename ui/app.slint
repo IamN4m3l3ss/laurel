@@ -167,6 +167,10 @@ export component App inherits Window {
     in property <[Item]> sessions;
     in property <[Item]> leftovers;
     in property <[Group]> runtime-groups;
+    in property <string> app-version;
+    in property <string> deps-note;
+    in property <string> deps-cmd;
+    in property <bool> deps-needed;
     // characters per log line: the log box's width (the sheet less padding) over a monospace 11 px cell
     out property <int> log-chars: max(40, floor((min(760px, root.width - 40px) - 56px) / max(1px, cell.preferred-width / 40)));
     // the log font's cell, measured: 40 characters
@@ -212,9 +216,11 @@ export component App inherits Window {
                 Icon { width: 30px; height: 30px; source: @image-url("icons/laurel-play.svg"); tint: Theme.text; }
             }
             Text { text: "Laurel"; color: Theme.text; font-size: 17px; font-weight: 800; vertical-alignment: center; }
+            // the version, quiet beside the name
+            if app-version != "": Text { text: "v" + app-version; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
             Rectangle { width: 6px; }
-            Select { width: 200px; y: (parent.height - self.height) / 2; choices: profiles; index <=> profile-index; enabled: !busy && !playing; chosen(i) => { profile-chosen(i); } }
-            Select { width: 190px; y: (parent.height - self.height) / 2; choices: presets; index <=> preset-index; enabled: !playing; chosen(i) => { preset-chosen(i); } }
+            Select { width: 180px; y: (parent.height - self.height) / 2; choices: profiles; index <=> profile-index; enabled: !busy && !playing; chosen(i) => { profile-chosen(i); } }
+            Select { width: 170px; y: (parent.height - self.height) / 2; choices: presets; index <=> preset-index; enabled: !playing; chosen(i) => { preset-chosen(i); } }
             Rectangle { horizontal-stretch: 1; }
             Chip { y: (parent.height - self.height) / 2; text: status-text; state: status-state; }
             IconBtn { icon: @image-url("icons/gear.svg"); label: "Settings"; active: sheet == "settings"; clicked => { sheet = "settings"; opened("settings"); } }
@@ -313,6 +319,20 @@ export component App inherits Window {
                             Text { text: update-note; color: Theme.text; font-size: Theme.small; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
                             if update-can: Btn { y: (parent.height - self.height) / 2; text: "Update"; primary: true; enabled: !busy && !playing; clicked => { fix("update"); } }
                             if restart-ready: Btn { y: (parent.height - self.height) / 2; text: "Restart"; primary: true; clicked => { fix("restart"); } }
+                        }
+                        // what is not installed, and the one command that installs it
+                        if deps-note != "": Rectangle {
+                            background: (deps-needed ? Theme.warn : Theme.accent).with-alpha(0.12);
+                            border-radius: 8px; height: 50px;
+                            VerticalLayout {
+                                padding-left: 10px; padding-right: 6px; padding-top: 5px; padding-bottom: 5px; spacing: 2px;
+                                Text { text: deps-note; color: Theme.text; font-size: Theme.small; overflow: elide; min-width: 0px; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Text { text: deps-cmd; color: Theme.muted; font-size: 11px; font-family: "monospace"; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; min-width: 0px; }
+                                    if deps-cmd != "": Btn { height: 20px; font-size: Theme.small; text: "Copy"; clicked => { fix("copydeps"); } }
+                                }
+                            }
                         }
                         Flickable {
                             vertical-stretch: 1; max-height: 100000px;

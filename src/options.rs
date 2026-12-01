@@ -47,7 +47,8 @@ pub const DEFS: &[Def] = &[
     Def { place: MAIN, id: "VICTORY_FSR_4K", label: "Upscaling", note: "", target: Target::Var("VICTORY_FSR_4K"), kind: Kind::Choice(FSR) },
     Def { place: MAIN, id: "fg", label: "Frame generation", note: "", target: Target::Fg, kind: Kind::Choice(FG) },
     Def { place: MAIN, id: "VICTORY_BVH_BUILDER", label: "Ray tracing", note: "", target: Target::Var("VICTORY_BVH_BUILDER"), kind: Kind::Toggle(Some("1"), Some("0")) },
-    Def { place: MAIN, id: "hud", label: "MangoHud overlay", note: "", target: Target::Hud, kind: Kind::Toggle(None, None) },
+    Def { place: MAIN, id: "hud", label: "MangoHud overlay", note: "", target: Target::Hud,
+          kind: Kind::Choice(&[("Off", Some("off")), ("Minimal", Some("minimal")), ("Standard", Some("standard")), ("Detailed", Some("detailed")), ("Full", Some("full"))]) },
     Def { place: MAIN, id: "VICTORY_PANEL", label: "Stats panel", note: "", target: Target::Var("VICTORY_PANEL"), kind: Kind::Toggle(Some("1"), Some("0")) },
     Def { place: MAIN, id: "VICTORY_START_WARM", label: "Make pipelines first", note: "", target: Target::Var("VICTORY_START_WARM"), kind: Kind::Toggle(None, Some("0")) },
     Def { place: MAIN, id: "VICTORY_PIPELINE_BOOK", label: "Record pipelines", note: "", target: Target::Var("VICTORY_PIPELINE_BOOK"), kind: Kind::Toggle(Some("1"), None) },
@@ -105,7 +106,7 @@ pub fn current(b: &Build, t: Target) -> Option<String> {
         Target::Display => Some(b.display.clone()),
         Target::GsSize => Some(b.gs_size.clone()),
         Target::GsRefresh => Some(b.gs_refresh.to_string()),
-        Target::Hud => Some(if b.hud { "1".into() } else { "0".into() }),
+        Target::Hud => Some(if !b.hud { "off".into() } else if b.hud_level.is_empty() { "standard".into() } else { b.hud_level.clone() }),
         Target::Mute => Some(if b.mute { "1".into() } else { "0".into() }),
         Target::Fg => Some(b.fg.to_string()),
     }
@@ -125,7 +126,13 @@ pub fn set(b: &mut Build, t: Target, v: Option<&str>) {
         Target::Display => b.display = v.unwrap_or("gamescope").into(),
         Target::GsSize => b.gs_size = v.unwrap_or("2560x1440").into(),
         Target::GsRefresh => b.gs_refresh = v.and_then(|x| x.parse().ok()).unwrap_or(240),
-        Target::Hud => b.hud = v == Some("1"),
+        Target::Hud => {
+            // "1"/"0": what presets and older settings say
+            b.hud = !matches!(v, None | Some("off") | Some("0"));
+            if let Some(level) = v.filter(|l| !["off", "0", "1"].contains(l)) {
+                b.hud_level = level.to_string();
+            }
+        }
         Target::Mute => b.mute = v == Some("1"),
         Target::Fg => b.fg = v.and_then(|x| x.parse().ok()).unwrap_or(1),
     }

@@ -433,6 +433,16 @@ pub fn patches(l: &Laurel, target: &str) -> Vec<Patch> {
         .collect()
 }
 
+/// Whether a patch changes code (built) rather than scripts only (run.sh and the like).
+pub fn touches_code(patch: &Path) -> bool {
+    read(patch).lines().filter_map(|l| l.strip_prefix("+++ b/")).any(|f| !f.trim().ends_with(".sh"))
+}
+
+/// xmem has a patch that is on and applies but is not in it (a git checkout).
+pub fn xmem_patches_pending(l: &Laurel) -> bool {
+    l.xmem().join(".git").exists() && patches(l, "xmem").iter().any(|p| p.on && p.state == "not applied")
+}
+
 /// The patches of a target that are on, as paths (for xmem's update, which starts from a clean tree).
 pub fn enabled_patches(l: &Laurel, target: &str) -> Vec<String> {
     patches(l, target).into_iter().filter(|p| p.on).map(|p| patch_dir(l, target).join(p.name).display().to_string()).collect()
@@ -489,7 +499,33 @@ echo "shader compiler ready""#;
     }
 }
 
-/// The Proton for NVIDIA: the one chosen, else Proton Experimental (proton-cachyos crashed inside
+/// The Wine AMD builds run on by default: GE-Proton 11-15, whose wineserver already has the change
+/// xmem patches into one (so xmem's own wineserver is not needed with it).
+pub const GE: &str = "GE-Proton11-15";
+const GE_URL: &str = "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-15/GE-Proton11-15-x86_64";
+
+pub fn ge() -> Option<PathBuf> {
+    crate::backend::protons().into_iter().find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(GE)))
+}
+
+/// Downloads GE-Proton 11-15 into Steam's compatibility tools (where Steam and Laurel find it),
+/// checked against its published SHA-512.
+pub fn ge_command() -> Cmd {
+    let dest = util::home().join(".local/share/Steam/compatibilitytools.d");
+    let body = r#"set -e
+mkdir -p "$1"; cd "$1"
+echo "downloading GE-Proton 11-15 (about 600 MB)"
+curl -fL --retry 3 -# -o GE-Proton11-15-x86_64.tar.gz "$2.tar.gz"
+curl -fsSL --retry 3 -o GE-Proton11-15-x86_64.sha512sum "$2.sha512sum"
+sha512sum -c GE-Proton11-15-x86_64.sha512sum || { echo "the download is not the file expected"; exit 1; }
+echo "unpacking"
+tar -xzf GE-Proton11-15-x86_64.tar.gz
+rm -f GE-Proton11-15-x86_64.tar.gz GE-Proton11-15-x86_64.sha512sum
+echo "GE-Proton 11-15 is installed""#;
+    Cmd { argv: vec!["bash".into(), "-c".into(), body.into(), "laurel".into(), dest.display().to_string(), GE_URL.into()], env: vec![], cwd: util::home() }
+}
+
+/// The Proton for the plain path: the one chosen, else GE-Proton 11-15, else Proton Experimental (proton-cachyos crashed inside
 /// NVIDIA's shader compiler in the fork's own runs), else GE-Proton, else any.
 pub fn nv_proton(l: &Laurel) -> Option<PathBuf> {
     if !l.cfg.nv_proton.is_empty() {
@@ -497,6 +533,10 @@ pub fn nv_proton(l: &Laurel) -> Option<PathBuf> {
     }
     let all = crate::backend::protons();
     let pick = |pat: &str| all.iter().find(|p| p.to_string_lossy().contains(pat)).cloned();
+    // GE-Proton 11-15 first, on AMD and NVIDIA alike
+    if let Some(g) = ge() {
+        return Some(g);
+    }
     pick("Proton - Experimental").or_else(|| pick("GE-Proton")).or_else(|| all.iter().find(|p| !p.to_string_lossy().contains("cachyos")).cloned()).or_else(|| all.first().cloned())
 }
 
@@ -581,7 +621,10 @@ pub fn nv_command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
             if mode == "shaders" {
                 argv.extend(["shaders".into(), win(game.join("shaders.rpf"))]);
             } else {
-                argv.extend(["warm".into(), "--used".into()]);
+                argv.push("warm".into());
+                if crate::backend::used_list(l, b) {
+                    argv.push("--used".into());
+                }
             }
         }
         "play" if !has_play(&l.source(b)) => {
