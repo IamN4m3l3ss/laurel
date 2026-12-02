@@ -501,8 +501,12 @@ pub fn command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
     };
     match mode {
         "setup" => Some(Cmd {
-            argv: vec![s("bash"), s("-c"), format!("set -e\n{}\nexec ./setup.sh", runtime::MIGRATE_UM_PATCH)],
-            env: vec![(s("XWIN_ACCEPT_LICENSE"), s("true"))],
+            argv: vec![s("bash"), s("-c"), format!("set -e\n{}\n{}\nexec ./setup.sh", runtime::PREFIX_HOME, runtime::MIGRATE_UM_PATCH)],
+            env: vec![
+                (s("XWIN_ACCEPT_LICENSE"), s("true")),
+                (s("PREFIXES"), runtime::prefixes_dir(l).display().to_string()),
+                (s("NAME"), if runtime::kind(l, b) == runtime::Kind::Own { b.id.clone() } else { s("xmem") }),
+            ],
             cwd: x,
         }),
         "update" => Some(Cmd {
@@ -520,13 +524,15 @@ shift 2
 for p in "$@"; do apply_patch "$p"; done
 echo "xmem at $(git log -1 --format='%h %s')"
 {}
+{}
 XWIN_ACCEPT_LICENSE=true ./setup.sh"#,
                     runtime::APPLY_PATCH,
+                    runtime::PREFIX_HOME,
                     runtime::MIGRATE_UM_PATCH
                 ),
                 [vec![x.display().to_string(), s(XMEM_URL)], runtime::enabled_patches(l, "xmem")].concat(),
             ),
-            env: vec![],
+            env: vec![(s("PREFIXES"), runtime::prefixes_dir(l).display().to_string()), (s("NAME"), s("xmem"))],
             cwd: x,
         }),
         "build" if b.kind == "xmem" => Some(Cmd { argv: vec![x.join("build.sh").display().to_string()], env: vec![], cwd: x }),

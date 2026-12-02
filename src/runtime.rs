@@ -683,6 +683,31 @@ apply_patch() {
 }
 "#;
 
+/// Before a runtime's setup.sh (bash, in the runtime's folder; PREFIXES and NAME given). A prefix
+/// that works is left where it is. Only when the runtime's drive cannot hold one (no ':' in names,
+/// as on NTFS: Wine's c: and z: links) and there is none yet, setup's prefix is made in Laurel's
+/// prefixes folder (when that drive can hold one), else in ~/.local/share/laurel-prefixes, linked
+/// from local/prefix. (Setup made a prefix on NTFS that Wine could not start in.)
+pub const PREFIX_HOME: &str = r#"
+mkdir -p local
+if [ ! -L local/prefix ] && ! touch "local/.laurel:test" 2>/dev/null; then
+  base="$HOME/.local/share/laurel-prefixes"
+  if mkdir -p "$PREFIXES" 2>/dev/null && touch "$PREFIXES/.laurel:test" 2>/dev/null; then base=$PREFIXES; fi
+  rm -f "$PREFIXES/.laurel:test"
+  # a prefix Wine got as far as making here does not work (its drive links are missing): it goes
+  if [ -d local/prefix ] && [ -z "$(ls -A local/prefix/dosdevices 2>/dev/null)" ]; then rm -rf local/prefix; fi
+  if [ ! -e local/prefix ]; then
+    mkdir -p "$base"
+    dest="$base/$NAME"
+    if [ -e "$dest" ]; then dest="$dest-$(date +%s)"; fi
+    mkdir -p "$dest"
+    ln -s "$dest" local/prefix
+    echo "this drive cannot hold a Wine prefix: setup makes it in $dest (linked)"
+  fi
+fi
+rm -f "local/.laurel:test"
+"#;
+
 /// Before a runtime's setup.sh (bash, run in the runtime's folder): xmem's patched() compares full
 /// object ids since env.sh 16b8452, and a source set up before that recorded its patch with short
 /// ones: the same changes then read as "deps/mesa has changes the patch does not" and setup
