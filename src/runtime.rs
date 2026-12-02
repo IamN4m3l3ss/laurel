@@ -908,6 +908,11 @@ pub fn keep_exe(l: &Laurel, b: &Build) {
     }
 }
 
+/// Whether a build is kept for this key (so its pipelines are worth keeping too).
+pub fn kept(l: &Laurel, b: &Build, key: &str) -> bool {
+    exe_store(l, b).join(format!("{key}.exe")).exists()
+}
+
 /// Puts back the build kept for the key the source has now; false when none was kept.
 pub fn restore_exe(l: &Laurel, b: &Build) -> bool {
     let Some(key) = build_key(l, b) else { return false };

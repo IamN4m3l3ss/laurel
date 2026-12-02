@@ -138,7 +138,14 @@ pub fn count_native(l: &Laurel, b: &Build, just_ran: bool) {
         match active {
             Some(d) => {
                 let n = count_pso(&d);
-                set_meta(l, b, &[("pipelines_on_disk", json!(n)), ("native_dir", json!(d.file_name().unwrap().to_string_lossy())), ("pipelines_new_build", json!(false)), counted_at()]);
+                let name = d.file_name().unwrap().to_string_lossy().to_string();
+                // which folder this build (its source and patches) uses: kept with a kept build
+                let mut by = meta(l, b)["native_for"].as_object().cloned().unwrap_or_default();
+                if let Some(key) = runtime::build_key(l, b) {
+                    by.insert(key, json!(name));
+                }
+                by.retain(|k, _| runtime::kept(l, b, k) || runtime::build_key(l, b).as_deref() == Some(k));
+                set_meta(l, b, &[("pipelines_on_disk", json!(n)), ("native_dir", json!(name)), ("native_for", Value::Object(by)), ("pipelines_new_build", json!(false)), counted_at()]);
             }
             // built since the last run or warm: which folder it uses is known at its next start
             None if std::fs::read_dir(l.cache(b).join("pipelines")).is_ok_and(|mut r| r.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with("native-")))) => {
@@ -170,6 +177,42 @@ pub fn count_native(l: &Laurel, b: &Build, just_ran: bool) {
         n += std::fs::read_dir(sub.path()).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".pso")).count() as u64;
     }
     set_meta(l, b, &[("pipelines_on_disk", json!(n)), ("native_dir", json!(d.file_name().unwrap().to_string_lossy()))]);
+}
+
+/// Native pipeline folders a build no longer uses: all but the one it uses now and those of builds
+/// kept for turning a patch or PR back. Nothing while that is not known (a new build not run yet).
+pub fn old_pipelines(l: &Laurel, b: &Build) -> Vec<PathBuf> {
+    if l.shared_cache().is_some() {
+        return vec![];
+    }
+    let m = meta(l, b);
+    let Some(active) = m["native_dir"].as_str().filter(|n| n.starts_with("native-")) else { return vec![] };
+    let keep: Vec<String> = m["native_for"].as_object().map(|o| o.iter().filter(|(k, _)| runtime::kept(l, b, k)).filter_map(|(_, v)| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    let dir = l.cache(b).join("pipelines");
+    let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .filter(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("native-") && n != active && !keep.iter().any(|k| *k == n) }))
+        .collect();
+    old.sort();
+    old
+}
+
+/// Removes folders of old pipelines (a job: tens of thousands of files take a while on some drives).
+pub fn prune_command(l: &Laurel, dirs: &[PathBuf]) -> Cmd {
+    let body = r#"set -e
+for d in "$@"; do
+  case "$(basename "$d")" in native-*) ;; *) continue ;; esac
+  echo "removing $(basename "$d") ($(du -sh "$d" 2>/dev/null | cut -f1))"
+  rm -rf -- "$d"
+done
+echo "old pipelines removed""#;
+    let mut argv = vec!["bash".to_string(), "-c".into(), body.into(), "laurel".into()];
+    argv.extend(dirs.iter().map(|d| d.display().to_string()));
+    Cmd { argv, env: vec![], cwd: l.home.clone() }
 }
 
 fn active_known(l: &Laurel, b: &Build) -> bool {
@@ -1378,6 +1421,27 @@ mod gamescope_tests {
 #[cfg(test)]
 mod hud_tests {
     use super::*;
+
+    /// Old pipeline folders: all but the one in use and those of builds kept for turning a PR back.
+    #[test]
+    fn old_pipeline_folders() {
+        let home = std::env::temp_dir().join(format!("laurel-prune-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let mut l = Laurel { home: home.clone(), cfg: Default::default() };
+        let b = Build { id: "b".into(), kind: "repo".into(), source: home.join("src").display().to_string(), ..Default::default() };
+        l.cfg.builds.push(b.clone());
+        let pipes = l.cache(&b).join("pipelines");
+        for n in ["native-x-now", "native-x-pr", "native-x-old"] {
+            std::fs::create_dir_all(pipes.join(n).join("00")).unwrap();
+        }
+        // nothing while the folder in use is not known (a new build not run yet)
+        assert!(old_pipelines(&l, &b).is_empty());
+        std::fs::create_dir_all(l.state_dir(&b).join("exes")).unwrap();
+        std::fs::write(l.state_dir(&b).join("exes/k1.exe"), "kept").unwrap();
+        set_meta(&l, &b, &[("native_dir", json!("native-x-now")), ("native_for", json!({"k1": "native-x-pr", "gone": "native-x-old"}))]);
+        assert_eq!(old_pipelines(&l, &b), vec![pipes.join("native-x-old")]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     /// The pipeline folder a run used, read from its log: the last one named.
     #[test]

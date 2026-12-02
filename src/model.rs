@@ -105,6 +105,9 @@ pub struct Config {
     pub zrox: bool,
     /// Defaults applied once (so turning one back on sticks): "wineserver-off".
     pub defaults_applied: Vec<String>,
+    /// Native pipeline folders of builds before are kept (by default they are removed once the
+    /// build in use has run, except those of builds kept for turning a patch or PR back).
+    pub keep_old_pipelines: bool,
     /// Patches turned off, as "<target>/<file>" (target: "xmem" or a build's id).
     pub patches_off: Vec<String>,
     /// The Wine (or Proton) each prefix was made with, by path: a Wine change goes to a prefix of its
@@ -135,6 +138,7 @@ impl Default for Config {
             ps_xinput: false,
             zrox: false,
             shared_prefix: false,
+            keep_old_pipelines: false,
             patches_off: vec![],
             prefix_wine: BTreeMap::new(),
             notes: BTreeMap::new(),

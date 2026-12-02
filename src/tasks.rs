@@ -32,6 +32,7 @@ pub fn title(mode: &str) -> &'static str {
         "controller" => "Setting up controllers",
         "ffx" => "Getting AMD's frame generation",
         "splitcache" => "Giving every build its own cache",
+        "prunepipes" => "Removing old pipelines",
         "prefix" => "Making the prefix",
         "dxc" => "Getting the shader compiler",
         "patches" => "Applying patches",

@@ -478,6 +478,8 @@ fn global_rows(st: &State) -> Vec<Opt> {
         o("g:pickgame", "Choose the game folder", String::new(), 3, false, String::new(), "Choose…"),
         o("g:autoupdate", "Update Laurel, xmem and repos", format!("checks GitHub at start and every 30 min; updates when idle (Laurel {})", selfupdate::current()), 0, l.cfg.auto_update, String::new(), ""),
         o("g:autobuild", "Build new repos", "as soon as they appear in repos/".into(), 0, l.cfg.auto_build, String::new(), ""),
+        o("g:keeppipes", "Keep old pipelines", "off: once a build has run, the pipelines of builds before go (those of builds kept to turn a PR back stay)".into(), 0, l.cfg.keep_old_pipelines, String::new(), ""),
+        o("g:prunepipes", "Old pipelines", "of builds before, in every build's cache".into(), 3, false, String::new(), "Remove now"),
         o("g:home", "Laurel folder", l.home.display().to_string(), 3, false, String::new(), "Open"),
         o("g:move", "Move it", "to an empty folder, on another drive too (a link stays here)".into(), 3, false, String::new(), "Move…"),
     ]
@@ -1229,6 +1231,11 @@ fn start_next(st: &mut State) {
             runtime::patches_command(l, &id)
         }
         "splitcache" => backend::split_cache_command(l),
+        // id: a build's, or empty for every build
+        "prunepipes" => {
+            let dirs: Vec<PathBuf> = l.cfg.builds.iter().filter(|b| id.is_empty() || b.id == id).flat_map(|b| backend::old_pipelines(l, b)).collect();
+            (!dirs.is_empty()).then(|| backend::prune_command(l, &dirs))
+        }
         "move" => Some(runtime::move_command(l, Path::new(&id))),
         "pr" => {
             // "<target>\t<owner>/<repo>\t<number>"
@@ -1441,6 +1448,7 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
             "warm" => {
                 if let Some(b) = &b {
                     backend::count_native(&st.l, b, true);
+                    prune_old(st, b);
                 }
             }
             _ => {}
@@ -1472,6 +1480,15 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
         st.queue.clear();
         st.play_after = None;
         st.flash(&label, false);
+    }
+}
+
+/// Once a build has run (its pipeline folder known), the folders of builds before are removed,
+/// unless kept (Settings → General) or belonging to a build kept for turning a patch back.
+fn prune_old(st: &mut State, b: &Build) {
+    if !st.l.cfg.keep_old_pipelines && !backend::old_pipelines(&st.l, b).is_empty() {
+        st.enqueue("prunepipes", &b.id);
+        start_next(st);
     }
 }
 
@@ -1815,6 +1832,7 @@ fn tick(app: &App, st: &mut State) {
                 }
                 if let Some(b) = st.build() {
                     backend::count_native(&st.l, &b, false);
+                    prune_old(st, &b);
                     // a start that failed at once (gamescope refusing an option, a missing file): said,
                     // from the end of its log, instead of nothing
                     if let Some(path) = st.log_path.clone().or_else(|| backend::latest_log(&st.l, &b)) {
@@ -2063,6 +2081,7 @@ fn wire(app: &App, s: &S) {
         }
         match id.as_str() {
             "g:autoupdate" => st.l.cfg.auto_update = v,
+            "g:keeppipes" => st.l.cfg.keep_old_pipelines = v,
             "g:autobuild" => st.l.cfg.auto_build = v,
             _ => {
                 if let Some(d) = options::def(&id) {
@@ -2194,6 +2213,16 @@ fn wire(app: &App, s: &S) {
                 start_next(st);
             }
             "g:pickgame" => pick(st, "Your dump of the game", true, Async::GameDir),
+            "g:prunepipes" => {
+                if st.busy() || st.playing() {
+                    st.flash("Wait until nothing runs", false);
+                } else if st.l.cfg.builds.iter().all(|b| backend::old_pipelines(&st.l, b).is_empty()) {
+                    st.flash("No old pipelines (a new build's are known once it has run)", true);
+                } else {
+                    st.enqueue("prunepipes", "");
+                    start_next(st);
+                }
+            }
             "g:move" => {
                 if st.playing() || st.busy() {
                     st.flash("Wait until nothing runs", false);
