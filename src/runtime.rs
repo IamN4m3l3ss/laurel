@@ -852,6 +852,62 @@ pub fn patches(l: &Laurel, target: &str) -> Vec<Patch> {
         .collect()
 }
 
+/// The source a build's exe is made from, as a key: its commit, its profile and the patches applied
+/// (Laurel's and PRs). Two builds with the same key are the same build.
+pub fn build_key(l: &Laurel, b: &Build) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let target = if b.kind == "xmem" { "xmem".to_string() } else { b.id.clone() };
+    let repo = l.source(b);
+    let head = Command::new("git").arg("-C").arg(&repo).args(["rev-parse", "HEAD"]).output().ok().filter(|o| o.status.success())?;
+    let mut h = Sha256::new();
+    h.update(&head.stdout);
+    h.update(l.exe(b).display().to_string().as_bytes());
+    for p in patches(l, &target).into_iter().filter(|p| p.state == "applied") {
+        h.update(p.name.as_bytes());
+        h.update(std::fs::read(patch_dir(l, &target).join(&p.name)).unwrap_or_default());
+    }
+    Some(format!("{:x}", h.finalize())[..16].to_string())
+}
+
+/// Builds kept by key (the last few), so turning a PR or patch off or on again puts back the build
+/// made with those patches instead of building again.
+fn exe_store(l: &Laurel, b: &Build) -> PathBuf {
+    l.state_dir(b).join("exes")
+}
+
+/// Keeps the build's exe as the one for its key now (after a build, or before patches change).
+pub fn keep_exe(l: &Laurel, b: &Build) {
+    let (exe, Some(key)) = (l.exe(b), build_key(l, b)) else { return };
+    // only a build made from this source: one older than its last commit is out of date
+    let committed = Command::new("git").arg("-C").arg(l.source(b)).args(["log", "-1", "--format=%ct"]).output().ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f64>().ok()).unwrap_or(0.0);
+    if !exe.exists() || util::mtime(&exe) < committed {
+        return;
+    }
+    let store = exe_store(l, b);
+    let _ = std::fs::create_dir_all(&store);
+    let _ = std::fs::copy(&exe, store.join(format!("{key}.exe")));
+    // the newest 5
+    let mut kept: Vec<PathBuf> = std::fs::read_dir(&store).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "exe")).collect();
+    kept.sort_by(|a, b| util::mtime(b).partial_cmp(&util::mtime(a)).unwrap_or(std::cmp::Ordering::Equal));
+    for old in kept.into_iter().skip(5) {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+/// Puts back the build kept for the key the source has now; false when none was kept.
+pub fn restore_exe(l: &Laurel, b: &Build) -> bool {
+    let Some(key) = build_key(l, b) else { return false };
+    let kept = exe_store(l, b).join(format!("{key}.exe"));
+    if !kept.exists() {
+        return false;
+    }
+    let exe = l.exe(b);
+    if let Some(dir) = exe.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::fs::copy(&kept, &exe).is_ok()
+}
+
 /// Whether a patch changes code (built) rather than scripts only (run.sh and the like).
 pub fn touches_code(patch: &Path) -> bool {
     read(patch).lines().filter_map(|l| l.strip_prefix("+++ b/")).any(|f| !f.trim().ends_with(".sh"))
@@ -1598,6 +1654,47 @@ mod tests {
         assert!(run().status.success());
         assert_eq!(std::fs::read_to_string(d.join(".git/um-patch")).unwrap(), before);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A build kept per patch set: turning a patch off and on again puts back the build made with
+    /// it, without building.
+    #[test]
+    fn builds_kept_per_patch_set() {
+        let dir = std::env::temp_dir().join(format!("laurel-exes-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&repo).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap().status.success());
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("a"), "1\n").unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "-qm", "one"]);
+        let mut l = Laurel { home: dir.clone(), cfg: Default::default() };
+        let exe = dir.join("game.exe");
+        let b = Build { id: "b".into(), kind: "repo".into(), source: repo.display().to_string(), exe: exe.display().to_string(), ..Default::default() };
+        l.cfg.builds.push(b.clone());
+        std::fs::create_dir_all(dir.join("patches/b")).unwrap();
+        std::fs::write(dir.join("patches/b/pr-5.patch"), "Laurel-PR: o/r#5\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-1\n+2\n").unwrap();
+        // the build without the PR, kept
+        std::fs::write(&exe, "built without").unwrap();
+        forget_patch_states();
+        keep_exe(&l, &b);
+        // the PR on, built, kept
+        git(&["apply", dir.join("patches/b/pr-5.patch").to_str().unwrap()]);
+        forget_patch_states();
+        std::fs::write(&exe, "built with").unwrap();
+        keep_exe(&l, &b);
+        // the PR off: the build without it comes back
+        git(&["apply", "-R", dir.join("patches/b/pr-5.patch").to_str().unwrap()]);
+        forget_patch_states();
+        assert!(restore_exe(&l, &b));
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "built without");
+        // and on again: the one with it
+        git(&["apply", dir.join("patches/b/pr-5.patch").to_str().unwrap()]);
+        forget_patch_states();
+        assert!(restore_exe(&l, &b));
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "built with");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A patch turned on is applied, turned off is taken back, and the rest of the repo is left alone.

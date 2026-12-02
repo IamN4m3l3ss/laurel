@@ -740,38 +740,6 @@ fn runtime_groups(st: &mut State) -> Vec<Group> {
         opts: model(rows),
     });
 
-    // patches: xmem's (AMD), and the current build's
-    st.patch_rows.clear();
-    let mut targets: Vec<(String, String)> = vec![];
-    if runtime::kind_cur(l) == runtime::Kind::Xmem {
-        targets.push(("xmem".into(), "xmem".into()));
-    }
-    if let Some(b) = st.build().filter(|b| b.kind == "repo") {
-        targets.push((b.id.clone(), b.name.clone()));
-    }
-    for (target, name) in targets {
-        let mut rows = vec![];
-        for p in runtime::patches(&st.l, &target) {
-            let i = st.patch_rows.len();
-            st.patch_rows.push((target.clone(), p.name.clone()));
-            let mut r = opt(&format!("r:patch:{i}"), &p.name, p.state.to_string(), 0);
-            r.on = p.on;
-            rows.push(r);
-        }
-        let mut add = opt(&format!("r:addpatch:{target}"), "Add a patch", "a .patch file, applied with git apply".into(), 3);
-        add.action = ss("Add…");
-        let mut folder = opt(&format!("r:openpatches:{target}"), "Patch folder", util::tilde(runtime::patch_dir(&st.l, &target)), 3);
-        folder.action = ss("Open");
-        rows.push(add);
-        rows.push(folder);
-        groups.push(Group {
-            title: ss(format!("PATCHES · {}", name.to_uppercase())),
-            note: ss("Each is applied or taken back on its own, then the build is built again; nothing else in the repo is touched."),
-            opts: model(rows),
-        });
-    }
-
-    let l = &st.l;
     if plain {
         let mut d = opt("r:dxc", "DirectX shader compiler", if runtime::dxc_ready(l) { util::tilde(runtime::dxc_dir(l)) } else { "needed by NVIDIA builds".into() }, if runtime::dxc_ready(l) { 4 } else { 3 });
         d.action = ss("Get");
@@ -1085,6 +1053,33 @@ fn refresh_saves(app: &App, st: &mut State, b: &Build) {
     app.set_saves_backups(model(bks));
 }
 
+/// Builds → Patches: the selected build's patches (xmem's for xmem), PRs among them, each on or off.
+fn build_patch_rows(st: &mut State) -> (String, Vec<Opt>) {
+    st.patch_rows.clear();
+    let Some(b) = st.l.cfg.builds.get(st.sel).cloned() else { return (String::new(), vec![]) };
+    let target = if b.kind == "xmem" { "xmem".to_string() } else { b.id.clone() };
+    let mut rows = vec![];
+    for p in runtime::patches(&st.l, &target) {
+        let i = st.patch_rows.len();
+        st.patch_rows.push((target.clone(), p.name.clone()));
+        let pr = util::read(runtime::patch_dir(&st.l, &target).join(&p.name)).lines().next().and_then(|l| l.strip_prefix("Laurel-PR: ").map(String::from));
+        let label = match &pr {
+            Some(r) => format!("PR {r}"),
+            None => p.name.trim_end_matches(".patch").to_string(),
+        };
+        let mut r = opt(&format!("r:patch:{i}"), &label, p.state.to_string(), 0);
+        r.on = p.on;
+        rows.push(r);
+    }
+    let mut add = opt(&format!("r:addpatch:{target}"), "Add a patch", "a .patch file, applied with git apply".into(), 3);
+    add.action = ss("Add…");
+    let mut folder = opt(&format!("r:openpatches:{target}"), "Patch folder", util::tilde(runtime::patch_dir(&st.l, &target)), 3);
+    folder.action = ss("Open");
+    rows.push(add);
+    rows.push(folder);
+    (b.name, rows)
+}
+
 fn refresh_builds(app: &App, st: &mut State) {
     let l = &st.l;
     let ups = st.updates.lock().unwrap().clone();
@@ -1136,6 +1131,9 @@ fn refresh_builds(app: &App, st: &mut State) {
     // the game folder, where the first start points to (the rest of Laurel's own is in Settings)
     let game: Vec<Opt> = global_rows(st).into_iter().filter(|o| o.id.starts_with("g:game") || o.id == "g:pickgame").collect();
     sync(app.get_game_opts(), game, same_opt, |m| app.set_game_opts(m));
+    let (pname, prows) = build_patch_rows(st);
+    app.set_patches_of(ss(pname));
+    app.set_build_patches(model(prows));
 }
 
 /// Settings → Laurel: Laurel's own options and Clean up.
@@ -1222,7 +1220,13 @@ fn start_next(st: &mut State) {
         }
         "prefix" => Some(runtime::prefix_command(l, Path::new(&id))),
         "dxc" => Some(runtime::dxc_command(l)),
-        "patches" => runtime::patches_command(l, &id),
+        "patches" => {
+            // the build as it is, kept for the patches it was made with (before they change)
+            if let Some(b) = l.cfg.builds.iter().find(|b| (id == "xmem" && b.kind == "xmem") || b.id == id) {
+                runtime::keep_exe(l, b);
+            }
+            runtime::patches_command(l, &id)
+        }
         "splitcache" => backend::split_cache_command(l),
         "move" => Some(runtime::move_command(l, Path::new(&id))),
         "pr" => {
@@ -1323,6 +1327,12 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
             message = format!("lsfg-vk cannot use your {dll}: {why}");
         }
     }
+    // a build made: kept for its source and patches (turning one off later puts it back)
+    if ok && mode == "build" {
+        if let Some(b) = st.l.cfg.builds.iter().find(|b| b.id == id).cloned() {
+            runtime::keep_exe(&st.l, &b);
+        }
+    }
     if ok {
         match mode.as_str() {
             "shaders" => {
@@ -1396,8 +1406,14 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
                 st.flash("Every build has its own shader and pipeline cache now", true);
             }
             "patches" => {
-                // the patched repo is built again, unless its patches change scripts only (run.sh)
-                let code = runtime::patches(&st.l, &id).iter().filter(|p| p.on).any(|p| runtime::touches_code(&runtime::patch_dir(&st.l, &id).join(&p.name)));
+                // a build made before with the patches as they are now comes back; else the patched
+                // repo is built again, unless its patches change scripts only (run.sh)
+                let built = st.l.cfg.builds.iter().find(|b| (id == "xmem" && b.kind == "xmem") || b.id == id).cloned();
+                let restored = built.as_ref().is_some_and(|b| runtime::restore_exe(&st.l, b));
+                if restored {
+                    st.note(&format!("{id}: the build made before with these patches put back (no build)"));
+                }
+                let code = !restored && runtime::patches(&st.l, &id).iter().filter(|p| p.on).any(|p| runtime::touches_code(&runtime::patch_dir(&st.l, &id).join(&p.name)));
                 if let Some(b) = st.l.cfg.builds.iter().find(|b| code && ((id == "xmem" && b.kind == "xmem") || b.id == id)) {
                     let bid = b.id.clone();
                     st.queue.push_front(("build".into(), bid));

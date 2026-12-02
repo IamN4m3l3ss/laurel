@@ -172,6 +172,9 @@ export component App inherits Window {
     in property <[Item]> leftovers;
     in property <[Group]> runtime-groups;
     in property <string> app-version;
+    in-out property <int> builds-tab;
+    in property <string> patches-of;
+    in property <[Opt]> build-patches;
     in-out property <int> settings-tab;
     in property <[Opt]> game-opts;
     in property <string> deps-note;
@@ -527,63 +530,87 @@ export component App inherits Window {
         title: "Builds";
         panel-width: 700px;
         close => { sheet = ""; }
-        Text {
-            text: "Every build runs on the xmem runtime (its patched RADV, vkd3d-proton and Wine). Put repos in the Laurel folder's repos/ (or link them there): they show up here and are built.";
-            color: Theme.muted; font-size: Theme.small; wrap: word-wrap;
-        }
         HorizontalLayout {
-            spacing: 8px;
-            Btn { text: "Open repos folder"; clicked => { open-folder("repos"); } }
-            Btn { text: "Link a repo…"; clicked => { item-act("builds", "link"); } }
-            Btn { text: "Look again"; clicked => { item-act("builds", "rescan"); } }
+            spacing: 6px;
+            IconBtn { icon: @image-url("icons/layers.svg"); label: "Builds"; active: builds-tab == 0; clicked => { builds-tab = 0; } }
+            IconBtn { icon: @image-url("icons/build.svg"); label: "Patches"; active: builds-tab == 1; clicked => { builds-tab = 1; } }
         }
-        HorizontalLayout {
-            spacing: 8px;
-            gh := Field { placeholder: "https://github.com/someone/some-fork"; horizontal-stretch: 1; }
-            Btn { text: "Add from GitHub"; primary: true; enabled: gh.text != "" && !busy; clicked => { item-act("github", gh.text); gh.text = ""; } }
-        }
-        for it[i] in builds: Rectangle {
-            min-height: 40px;
-            ItemView { item: it; busy: busy || playing; act(k) => { item-act("build", k); } }
-            TouchArea { width: parent.width - 120px; x: 0; clicked => { remove-armed = false; build-select(i); } }
-        }
-        SectionTitle { text: "SELECTED BUILD"; height: 26px; vertical-alignment: bottom; }
-        Text { text: b-detail; color: Theme.muted; font-size: Theme.small; wrap: char-wrap; min-width: 0px; }
-        Row { label: "Name"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-name; } }
-        Row { label: "Source"; note: "The repo folder"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-source; } }
-        if b-branches.length > 0: Row {
-            label: "Branch"; note: "Updates follow it";
-            Select { width: 300px; y: (parent.height - self.height) / 2; choices: b-branches; index: b-branch-index; enabled: !busy && !playing; chosen(i) => { build-branch(i); } }
-        }
-        Row {
-            label: "Test a PR"; note: "Its changes as a patch, on or off under Settings → Runtime";
-            HorizontalLayout {
-                spacing: 6px; width: 300px;
-                pr := Field { y: 2px; placeholder: "63, or a link to a pull request"; horizontal-stretch: 1; }
-                Btn { y: 2px; text: "Add"; enabled: pr.text != "" && !busy && !playing; clicked => { build-pr(pr.text); pr.text = ""; } }
+        if builds-tab == 0: VerticalLayout {
+            spacing: 10px;
+            Text {
+                text: "Every build runs on the xmem runtime (its patched RADV, vkd3d-proton and Wine). Put repos in the Laurel folder's repos/ (or link them there): they show up here and are built.";
+                color: Theme.muted; font-size: Theme.small; wrap: word-wrap;
             }
-        }
-        Row { label: "Executable"; note: "Only to use one from elsewhere"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-exe; placeholder: "found in the repo"; } }
-        HorizontalLayout {
-            spacing: 8px;
-            Btn { text: "Save"; primary: true; clicked => { build-save(); } }
-            Rectangle { horizontal-stretch: 1; }
-            Btn {
-                text: remove-armed ? remove-confirm : "Remove build";
-                danger: true;
-                enabled: build-removable && !busy && !playing;
-                clicked => {
-                    if remove-armed { build-remove(); remove-armed = false; } else { remove-armed = true; }
+            HorizontalLayout {
+                spacing: 8px;
+                Btn { text: "Open repos folder"; clicked => { open-folder("repos"); } }
+                Btn { text: "Link a repo…"; clicked => { item-act("builds", "link"); } }
+                Btn { text: "Look again"; clicked => { item-act("builds", "rescan"); } }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                gh := Field { placeholder: "https://github.com/someone/some-fork"; horizontal-stretch: 1; }
+                Btn { text: "Add from GitHub"; primary: true; enabled: gh.text != "" && !busy; clicked => { item-act("github", gh.text); gh.text = ""; } }
+            }
+            for it[i] in builds: Rectangle {
+                min-height: 40px;
+                ItemView { item: it; busy: busy || playing; act(k) => { item-act("build", k); } }
+                TouchArea { width: parent.width - 120px; x: 0; clicked => { remove-armed = false; build-select(i); } }
+            }
+            SectionTitle { text: "SELECTED BUILD"; height: 26px; vertical-alignment: bottom; }
+            Text { text: b-detail; color: Theme.muted; font-size: Theme.small; wrap: char-wrap; min-width: 0px; }
+            Row { label: "Name"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-name; } }
+            Row { label: "Source"; note: "The repo folder"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-source; } }
+            if b-branches.length > 0: Row {
+                label: "Branch"; note: "Updates follow it";
+                Select { width: 300px; y: (parent.height - self.height) / 2; choices: b-branches; index: b-branch-index; enabled: !busy && !playing; chosen(i) => { build-branch(i); } }
+            }
+            Row { label: "Executable"; note: "Only to use one from elsewhere"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-exe; placeholder: "found in the repo"; } }
+            HorizontalLayout {
+                spacing: 8px;
+                Btn { text: "Save"; primary: true; clicked => { build-save(); } }
+                Rectangle { horizontal-stretch: 1; }
+                Btn {
+                    text: remove-armed ? remove-confirm : "Remove build";
+                    danger: true;
+                    enabled: build-removable && !busy && !playing;
+                    clicked => {
+                        if remove-armed { build-remove(); remove-armed = false; } else { remove-armed = true; }
+                    }
                 }
             }
+            SectionTitle { text: "GAME"; height: 26px; vertical-alignment: bottom; }
+            for o in game-opts: OptView {
+                opt: o;
+                toggled(id, v) => { opt-toggled(id, v); }
+                chosen(id, idx) => { opt-chosen(id, idx); }
+                text-done(id, t) => { opt-text(id, t); }
+                action(id) => { opt-action(id); }
+            }
         }
-        SectionTitle { text: "GAME"; height: 26px; vertical-alignment: bottom; }
-        for o in game-opts: OptView {
-            opt: o;
-            toggled(id, v) => { opt-toggled(id, v); }
-            chosen(id, idx) => { opt-chosen(id, idx); }
-            text-done(id, t) => { opt-text(id, t); }
-            action(id) => { opt-action(id); }
+        // the selected build's patches: PRs and your own, each on or off
+        if builds-tab == 1: VerticalLayout {
+            spacing: 0px;
+            SectionTitle { text: "PATCHES · " + patches-of; height: 26px; vertical-alignment: bottom; }
+            Text { text: "Pick the build on the Builds tab. A patch goes on or off by itself; a build made before with the same patches comes back without building again."; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
+            Row {
+                label: "Test a PR"; note: "Its changes as a patch of this build, on or off below";
+                HorizontalLayout {
+                    spacing: 6px; width: 300px;
+                    pr := Field { y: 2px; placeholder: "63, or a link to a pull request"; horizontal-stretch: 1; }
+                    Btn { y: 2px; text: "Add"; enabled: pr.text != "" && !busy && !playing; clicked => { build-pr(pr.text); pr.text = ""; } }
+                }
+            }
+            for o[i] in build-patches: VerticalLayout {
+                if i > 0: Rectangle { height: 1px; background: Theme.border.with-alpha(0.6); }
+                OptView {
+                    opt: o;
+                    toggled(id, v) => { opt-toggled(id, v); }
+                    chosen(id, idx) => { opt-chosen(id, idx); }
+                    text-done(id, t) => { opt-text(id, t); }
+                    action(id) => { opt-action(id); }
+                }
+            }
         }
     }
 
