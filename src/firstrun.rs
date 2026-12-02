@@ -124,8 +124,16 @@ pub fn ship_to_forks(l: &Laurel) {
 pub fn git_file_modes(l: &Laurel) {
     let mut repos = vec![l.xmem()];
     repos.extend(l.cfg.builds.iter().filter(|b| b.kind == "repo").map(|b| l.source(b)));
+    // and the runtimes' sources (Mesa, vkd3d-proton, Wine under deps/): setup.sh keeps them only
+    // while they hold nothing but its patch, and every file "changed" read as edits of someone's
+    let deps: Vec<std::path::PathBuf> = repos
+        .iter()
+        .flat_map(|r| std::fs::read_dir(r.join("deps")).into_iter().flatten().flatten().map(|e| e.path()))
+        .collect();
+    repos.extend(deps);
     for r in repos.into_iter().filter(|r| r.join(".git").exists()) {
-        let fs = std::process::Command::new("stat").args(["-f", "-L", "-c", "%T"]).arg(&r).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        // findmnt names the filesystem (stat says only "fuse" for ntfs-3g's fuseblk)
+        let fs = std::process::Command::new("findmnt").args(["-no", "FSTYPE", "--target"]).arg(&r).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
         if ["fuseblk", "ntfs", "ntfs3", "exfat", "vfat", "msdos"].contains(&fs.as_str()) {
             let _ = std::process::Command::new("git").arg("-C").arg(&r).args(["config", "core.fileMode", "false"]).status();
         }
@@ -135,6 +143,27 @@ pub fn git_file_modes(l: &Laurel) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A repo (and a runtime source under deps/) on an NTFS drive (LAUREL_NTFS_TEST=a folder on
+    /// one): git told to leave permissions out.
+    #[test]
+    fn git_leaves_permissions_out_on_ntfs() {
+        let Some(ntfs) = std::env::var_os("LAUREL_NTFS_TEST").map(std::path::PathBuf::from) else { return };
+        let x = ntfs.join(format!("laurel-modes-test-{}", std::process::id()));
+        let git = |d: &std::path::Path, args: &[&str]| std::process::Command::new("git").arg("-C").arg(d).args(args).output().unwrap();
+        std::fs::create_dir_all(x.join("deps/mesa")).unwrap();
+        git(&x, &["init", "-q"]);
+        git(&x.join("deps/mesa"), &["init", "-q"]);
+        git(&x, &["config", "core.fileMode", "true"]);
+        git(&x.join("deps/mesa"), &["config", "core.fileMode", "true"]);
+        let mut l = Laurel { home: ntfs.clone(), cfg: Default::default() };
+        l.cfg.xmem_dir = x.display().to_string();
+        git_file_modes(&l);
+        for d in [x.clone(), x.join("deps/mesa")] {
+            assert_eq!(String::from_utf8_lossy(&git(&d, &["config", "core.fileMode"]).stdout).trim(), "false", "{}", d.display());
+        }
+        let _ = std::fs::remove_dir_all(&x);
+    }
 
     /// On this PC's xmem fork (LAUREL_FORK_TEST=its repo): Laurel's xmem patches that apply to it are
     /// shipped to its patch folder (in a Laurel folder of the test's; the fork is only read).
