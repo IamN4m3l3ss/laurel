@@ -850,11 +850,11 @@ pub fn launch(l: &Laurel, b: &Build) -> std::io::Result<(Child, PathBuf)> {
             gs.push("--force-grab-cursor".into());
         }
         if b.hud {
-            if gamescope_mangoapp() {
+            // MangoHud in the game (its layer) by default: Shift_R+F12 hides and shows it. As
+            // gamescope's overlay (mangoapp), when chosen and there: hidden once, it did not come back
+            if l.cfg.hud_mangoapp && gamescope_mangoapp() {
                 gs.push("--mangoapp".into());
             } else {
-                // an older gamescope (Ubuntu's, Mint's) has no --mangoapp, or MangoHud has no
-                // mangoapp: MangoHud's layer on the game inside it, as before --mangoapp
                 env.push(("MANGOHUD".into(), "1".into()));
             }
         }

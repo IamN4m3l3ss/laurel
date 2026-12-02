@@ -341,7 +341,7 @@ fn opt_row(st: &mut State, d: &options::Def, b: &Build, cat: &Catalog) -> Option
         o.note = ss(if o.on { "before the window opens (no stutter)" } else { "off: quick start, stutters at first" });
     }
     if d.id == "hud" {
-        o.note = ss("Shift_R+F12 in game");
+        o.note = ss("right Shift + F12 in game");
     }
     Some(o)
 }
@@ -478,6 +478,7 @@ fn global_rows(st: &State) -> Vec<Opt> {
         o("g:pickgame", "Choose the game folder", String::new(), 3, false, String::new(), "Choose…"),
         o("g:autoupdate", "Update Laurel, xmem and repos", format!("checks GitHub at start and every 30 min; updates when idle (Laurel {})", selfupdate::current()), 0, l.cfg.auto_update, String::new(), ""),
         o("g:autobuild", "Build new repos", "as soon as they appear in repos/".into(), 0, l.cfg.auto_build, String::new(), ""),
+        o("g:hudapp", "MangoHud as gamescope's overlay", "off: in the game, where right Shift + F12 hides and shows it; on: gamescope draws it (mangoapp), and hidden it may not come back".into(), 0, l.cfg.hud_mangoapp, String::new(), ""),
         o("g:keeppipes", "Keep old pipelines", "off: once a build has run, the pipelines of builds before go (those of builds kept to turn a PR back stay)".into(), 0, l.cfg.keep_old_pipelines, String::new(), ""),
         o("g:prunepipes", "Old pipelines", "of builds before, in every build's cache".into(), 3, false, String::new(), "Remove now"),
         o("g:home", "Laurel folder", l.home.display().to_string(), 3, false, String::new(), "Open"),
@@ -2082,6 +2083,7 @@ fn wire(app: &App, s: &S) {
         match id.as_str() {
             "g:autoupdate" => st.l.cfg.auto_update = v,
             "g:keeppipes" => st.l.cfg.keep_old_pipelines = v,
+            "g:hudapp" => st.l.cfg.hud_mangoapp = v,
             "g:autobuild" => st.l.cfg.auto_build = v,
             _ => {
                 if let Some(d) = options::def(&id) {
