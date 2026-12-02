@@ -594,10 +594,10 @@ export component App inherits Window {
             SectionTitle { text: "PATCHES · " + patches-of; height: 26px; vertical-alignment: bottom; }
             Text { text: "Pick the build on the Builds tab. A patch goes on or off by itself; a build made before with the same patches comes back without building again."; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
             Row {
-                label: "Test a PR"; note: "Its changes as a patch of this build, on or off below";
+                label: "Test a PR"; note: "One or several; each a patch of this build, on or off below";
                 HorizontalLayout {
                     spacing: 6px; width: 300px;
-                    pr := Field { y: 2px; placeholder: "63, or a link to a pull request"; horizontal-stretch: 1; }
+                    pr := Field { y: 2px; placeholder: "163, 166 or links to pull requests"; horizontal-stretch: 1; }
                     Btn { y: 2px; text: "Add"; enabled: pr.text != "" && !busy && !playing; clicked => { build-pr(pr.text); pr.text = ""; } }
                 }
             }

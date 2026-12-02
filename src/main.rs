@@ -1454,6 +1454,9 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
         if st.queue.is_empty() && st.play_after.is_none() {
             st.flash(&label, true);
         }
+    } else if mode == "pr" && st.queue.iter().any(|(m, _)| m == "patches") {
+        // one of several PRs could not be fetched or does not apply: the others still go in
+        st.flash(&label, false);
     } else {
         st.queue.clear();
         st.play_after = None;
@@ -2473,16 +2476,25 @@ fn wire(app: &App, s: &S) {
     cb!(on_build_pr, |st, app, input: SharedString| {
         if let Some(b) = st.l.cfg.builds.get(st.sel).cloned() {
             let target = if b.kind == "xmem" { "xmem".to_string() } else { b.id.clone() };
-            match runtime::pr_ref(&st.l, &target, &input) {
-                Some((o, r, n)) if !st.busy() && !st.playing() => {
+            // several at once: "163, 166", "163 166" or links, each fetched, then all applied in one go
+            let asked: Vec<&str> = input.split([',', ' ', ';', '\n']).map(str::trim).filter(|t| !t.is_empty()).collect();
+            let refs: Vec<_> = asked.iter().map(|t| runtime::pr_ref(&st.l, &target, t)).collect();
+            if let Some(bad) = asked.iter().zip(&refs).find(|(_, r)| r.is_none()).map(|(t, _)| *t) {
+                st.flash(&format!("\"{bad}\": not a PR number (of this build's GitHub repo) or a link like github.com/owner/repo/pull/63"), false);
+            } else if refs.is_empty() {
+                st.flash("A PR number, several (163, 166) or links", false);
+            } else if st.busy() || st.playing() {
+                st.flash("Wait until nothing runs", false);
+            } else {
+                let mut names = vec![];
+                for (o, r, n) in refs.into_iter().flatten() {
                     st.enqueue("pr", &format!("{target}\t{o}/{r}\t{n}"));
-                    // then applied (and the build built again when it changes code)
-                    st.enqueue("patches", &target);
-                    start_next(st);
-                    st.flash(&format!("{}: testing PR #{n} of {o}/{r}", b.name), true);
+                    names.push(format!("#{n}"));
                 }
-                Some(_) => st.flash("Wait until nothing runs", false),
-                None => st.flash("A PR number (of this build's GitHub repo) or a link like github.com/owner/repo/pull/63", false),
+                // then applied (and the build built again when it changes code)
+                st.enqueue("patches", &target);
+                start_next(st);
+                st.flash(&format!("{}: testing PR {}", b.name, names.join(", ")), true);
             }
         }
         refresh(&app, st);
