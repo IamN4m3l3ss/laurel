@@ -121,6 +121,35 @@ fn warm_done(l: &Laurel, b: &Build) -> Option<(String, u64)> {
 /// Counts the build's own folder; `just_ran`: the build has just made pipelines, so the newest folder
 /// is its own (how a build's folder is first found).
 pub fn count_native(l: &Laurel, b: &Build, just_ran: bool) {
+    // the build as it is now: its exe's time (a build, or a kept one put back, is newer than the runs)
+    let exe_t = util::mtime(l.exe(b));
+    let counted_at = || ("pipelines_counted_at", json!(util::now()));
+    if l.shared_cache().is_none() && exe_t > 0.0 {
+        // the folder the last run of this build used, as its log names it; else the folder the game
+        // last added to, when that was after the build. The fingerprint in a folder's name changes
+        // with the translator and the driver, so a new build often starts a new one: the folder once
+        // remembered is not taken on trust (it kept an old build's 94k counted for new ones).
+        let active = newest_log(l, b)
+            .filter(|(_, t)| *t >= exe_t)
+            .and_then(|(p, _)| native_named(&read(&p)))
+            .map(|n| l.cache(b).join("pipelines").join(n))
+            .filter(|d| d.is_dir())
+            .or_else(|| native_dir(l, b).filter(|d| folder_time(d) >= exe_t));
+        match active {
+            Some(d) => {
+                let n = count_pso(&d);
+                set_meta(l, b, &[("pipelines_on_disk", json!(n)), ("native_dir", json!(d.file_name().unwrap().to_string_lossy())), ("pipelines_new_build", json!(false)), counted_at()]);
+            }
+            // built since the last run or warm: which folder it uses is known at its next start
+            None if std::fs::read_dir(l.cache(b).join("pipelines")).is_ok_and(|mut r| r.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with("native-")))) => {
+                set_meta(l, b, &[("pipelines_on_disk", json!(0)), ("native_dir", Value::Null), ("pipelines_new_build", json!(true)), counted_at()]);
+            }
+            None => {}
+        }
+        if active_known(l, b) || meta(l, b)["pipelines_new_build"].as_bool() == Some(true) {
+            return;
+        }
+    }
     let dir = own_native_dir(l, b).or_else(|| if just_ran { native_dir(l, b) } else { None });
     // no folder of its own: what its warm-done list says it made (in the driver's cache)
     if dir.is_none() && l.shared_cache().is_none() {
@@ -141,6 +170,30 @@ pub fn count_native(l: &Laurel, b: &Build, just_ran: bool) {
         n += std::fs::read_dir(sub.path()).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".pso")).count() as u64;
     }
     set_meta(l, b, &[("pipelines_on_disk", json!(n)), ("native_dir", json!(d.file_name().unwrap().to_string_lossy()))]);
+}
+
+fn active_known(l: &Laurel, b: &Build) -> bool {
+    meta(l, b)["native_dir"].as_str().is_some_and(|n| n.starts_with("native-"))
+}
+
+/// The .pso files in a native pipelines folder (in its two-letter subfolders).
+fn count_pso(d: &Path) -> u64 {
+    std::fs::read_dir(d).into_iter().flatten().flatten().map(|sub| std::fs::read_dir(sub.path()).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".pso")).count() as u64).sum()
+}
+
+/// When a native folder was last added to: pipelines go in its subfolders, whose times change.
+fn folder_time(d: &Path) -> f64 {
+    std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| util::mtime(e.path())).fold(util::mtime(d), f64::max)
+}
+
+/// The build's newest game log (path, time).
+fn newest_log(l: &Laurel, b: &Build) -> Option<(PathBuf, f64)> {
+    std::fs::read_dir(l.logs(b)).ok()?.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("run-"))).map(|p| { let t = util::mtime(&p); (p, t) }).max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+}
+
+/// The native pipelines folder a game log names last (in its "native pipeline missed" lines).
+pub fn native_named(log: &str) -> Option<String> {
+    regex::Regex::new(r"native-[A-Za-z0-9+_.-]*-[0-9a-f]{16}").unwrap().find_iter(log).last().map(|m| m.as_str().to_string())
 }
 
 pub fn note_warm_line(l: &Laurel, b: &Build, line: &str) -> bool {
@@ -1073,20 +1126,18 @@ pub fn checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
         };
         // GE-Proton 11-15 is the recommended Wine: offered when it is not the one in use
         let (detail, action) = match (ok, runtime::ge()) {
-            (true, Some(_)) => (format!("{detail} · GE-Proton 11-15 is recommended"), "Use GE"),
-            (true, None) => (format!("{detail} · GE-Proton 11-15 is recommended"), "Get GE"),
-            _ => (detail, "Set up"),
+            (true, _) => (format!("{detail} · recommended: GE-Proton 11-15 or newer (its wineserver has xmem's change)"), runtime::ge_action()),
+            _ => (detail, "Set up".to_string()),
         };
-        out.push(row(if action == "Set up" { "wine" } else { "ge" }, ok, "Wine", detail, action));
+        out.push(row(if action == "Set up" { "wine" } else { "ge" }, ok, "Wine", detail, &action));
     } else {
         let proton = conf_value(&conf, "PROTON").and_then(|p| Path::new(&p).file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_else(|| "auto".into());
         if let Some(tag) = runtime::ge_update(l) {
-            out.push(row("geupdate", true, "Wine", format!("Proton: {proton} · {tag} is out: Update moves your prefix to it"), "Update"));
+            out.push(row("geupdate", true, "Wine", format!("Proton: {} · {} is out (download about 600 MB; your prefix moves to it)", runtime::ge_pretty(proton.trim_end_matches("-x86_64")), runtime::ge_pretty(&tag)), &format!("Update to {}", runtime::ge_pretty(&tag))));
         } else if runtime::ge_ok(&proton) {
             out.push(row("wine", true, "Wine", format!("Proton: {proton} (its wineserver has xmem's change)"), ""));
         } else {
-            let action = if runtime::ge().is_some() { "Use GE" } else { "Get GE" };
-            out.push(row("ge", true, "Wine", format!("Proton: {proton} · GE-Proton 11-15 is recommended"), action));
+            out.push(row("ge", true, "Wine", format!("Proton: {proton} · recommended: GE-Proton 11-15 or newer (its wineserver has xmem's change)"), &runtime::ge_action()));
         }
     }
     let pre = runtime::prefix(l);
@@ -1129,13 +1180,25 @@ fn game_and_build(l: &Laurel, b: &Build, out: &mut Vec<CheckRow>) {
     };
     out.push(row("shaders", ok, "Shaders", detail, if sh { "Redo" } else { "Prepare" }));
     let (known, made, book) = pipelines(l, b);
-    let detail = if known > 0 { format!("{} of {} made ahead", made.min(known), known) } else if made > 0 { format!("{made} made ahead") } else { "none made ahead".into() };
+    let new_build = meta(l, b)["pipelines_new_build"].as_bool() == Some(true);
+    // a new build often has a new translator: its pipelines then start over (in a folder of their own)
+    let short = known > 0 && made < known * 9 / 10;
+    let detail = if new_build {
+        "new build since the last run: if its shader translator changed, its pipelines start over (stutter at first): Warm makes them".to_string()
+    } else if known > 0 {
+        format!("{} of {} made ahead{}", made.min(known), known, if short { ": Warm recommended (a new build starts over when its translator changed)" } else { "" })
+    } else if made > 0 {
+        format!("{made} made ahead")
+    } else {
+        "none made ahead".into()
+    };
     let detail = match (book > 0, used_list(l, b)) {
+        _ if new_build || short => detail,
         (true, true) => format!("{detail} · book {}", util::human(book)),
         (true, false) => format!("{detail} · book {}: Warm makes all of it", util::human(book)),
         _ => format!("{detail} · nothing recorded"),
     };
-    out.push(row("warm", made > 0 || book == 0, "Pipelines", detail, if book > 0 { "Warm" } else { "" }));
+    out.push(row("warm", (made > 0 && !short && !new_build) || book == 0, "Pipelines", detail, if book > 0 { "Warm" } else { "" }));
 }
 
 /// No xmem (NVIDIA, or AMD with Proton only): Proton, the launcher, the shader compiler, then what
@@ -1147,11 +1210,11 @@ fn nv_checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
     let umu = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("umu-run").is_file()));
     let via = if umu { "umu-run" } else { "proton run (umu-launcher is the usual way)" };
     match runtime::nv_proton(l) {
-        Some(p) if runtime::nvidia(l) && runtime::cachyos(&p) => out.push(row("ge", false, "Proton", format!("{}: crashed in NVIDIA's shader compiler before; GE-Proton 11-15 is the default", p.file_name().unwrap_or_default().to_string_lossy()), if runtime::ge().is_some() { "Use GE" } else { "Get GE" })),
-        Some(p) if runtime::ge_update(l).is_some() => out.push(row("geupdate", true, "Proton", format!("{} · {} is out: Update moves your prefix to it", p.file_name().unwrap_or_default().to_string_lossy(), runtime::ge_update(l).unwrap_or_default()), "Update")),
+        Some(p) if runtime::nvidia(l) && runtime::cachyos(&p) => out.push(row("ge", false, "Proton", format!("{}: crashed in NVIDIA's shader compiler before; GE-Proton 11-15 is the default", p.file_name().unwrap_or_default().to_string_lossy()), &runtime::ge_action())),
+        Some(p) if runtime::ge_update(l).is_some() => out.push(row("geupdate", true, "Proton", format!("{} · {} is out (download about 600 MB; your prefix moves to it)", runtime::ge_pretty(p.file_name().unwrap_or_default().to_string_lossy().trim_end_matches("-x86_64")), runtime::ge_pretty(&runtime::ge_update(l).unwrap_or_default())), &format!("Update to {}", runtime::ge_pretty(&runtime::ge_update(l).unwrap_or_default())))),
         Some(p) if p.file_name().is_some_and(|n| runtime::ge_ok(&n.to_string_lossy())) => out.push(row("proton", true, "Proton", format!("{} · {via}", p.file_name().unwrap_or_default().to_string_lossy()), "")),
-        Some(p) => out.push(row("ge", true, "Proton", format!("{} · {via} · GE-Proton 11-15 is recommended", p.file_name().unwrap_or_default().to_string_lossy()), if runtime::ge().is_some() { "Use GE" } else { "Get GE" })),
-        None => out.push(row("ge", false, "Proton", "none installed: Get GE downloads GE-Proton 11-15".into(), "Get GE")),
+        Some(p) => out.push(row("ge", true, "Proton", format!("{} · {via} · recommended: GE-Proton 11-15 or newer", p.file_name().unwrap_or_default().to_string_lossy()), &runtime::ge_action())),
+        None => out.push(row("ge", false, "Proton", format!("none installed: {} (about 600 MB) into Steam's compatibility tools", runtime::ge_action()), &runtime::ge_action())),
     }
     let dxc = runtime::dxc_ready(l);
     out.push(row("dxc", dxc, "Compiler", if dxc { "DirectX shader compiler in place".into() } else { "the DirectX shader compiler is needed".into() }, if dxc { "" } else { "Get" }));
@@ -1315,6 +1378,15 @@ mod gamescope_tests {
 #[cfg(test)]
 mod hud_tests {
     use super::*;
+
+    /// The pipeline folder a run used, read from its log: the last one named.
+    #[test]
+    fn native_folder_from_log() {
+        let log = "WARN native pipeline missed at first use name=\"0b47\" file=Z:\\home\\x\\cache\\xmem\\pipelines\\native-shadow-bounds-1+cull-write-pages-1-3b7fe1b9825b965b\\0b\\0b47.pso\n\
+                   WARN native pipeline missed at first use name=\"8b22\" file=Z:\\home\\x\\cache\\xmem\\pipelines\\native-shadow-bounds-1+cull-write-pages-1-84a89d9d99fa0e16\\8b\\8b22.pso\n";
+        assert_eq!(native_named(log).as_deref(), Some("native-shadow-bounds-1+cull-write-pages-1-84a89d9d99fa0e16"));
+        assert_eq!(native_named("nothing here"), None);
+    }
 
     fn info(fg: u32) -> HudInfo {
         HudInfo { fg, fsr_fg: false, upscaling: "FSR 4 Quality".into(), render: "1707x960".into(), output: "2560x1440".into(), cap: "30 fps".into(), build: "xmem".into(), console: "Series X".into(), rt: true }

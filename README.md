@@ -69,7 +69,7 @@ cd laurel
    **NVIDIA:** **Status → Get one** fetches an NVIDIA build, and **Get** the shader compiler.
 4. **Play.**
 
-GE-Proton 11-15 is the default Wine on both (**Get GE** in Status downloads it). Status lists any
+GE-Proton 11-15 is the default Wine on both (Status offers **Download GE-Proton …**, or **Switch to …** when one is installed). Status lists any
 program that is missing, with the one command that installs them all (**Copy**), and a job that
 fails says what to do about it.
 

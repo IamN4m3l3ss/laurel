@@ -1008,9 +1008,10 @@ echo "shader compiler ready""#;
 pub const GE: &str = "GE-Proton11-15";
 const GE_RELEASES: &str = "https://github.com/GloriousEggroll/proton-ge-custom/releases/download";
 
-/// "GE-Proton11-15" → (11, 15).
+/// "GE-Proton11-15" → (11, 15); its folder's name ("GE-Proton11-15-x86_64", as GE names them
+/// since 11) too.
 pub fn ge_version(name: &str) -> Option<(u32, u32)> {
-    let c = regex::Regex::new(r"^GE-Proton(\d+)-(\d+)$").unwrap().captures(name)?;
+    let c = regex::Regex::new(r"^GE-Proton(\d+)-(\d+)(-x86_64)?$").unwrap().captures(name)?;
     Some((c[1].parse().ok()?, c[2].parse().ok()?))
 }
 
@@ -1034,7 +1035,7 @@ pub fn ge() -> Option<PathBuf> {
 static GE_LATEST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// GE-Proton's newest release on GitHub (with an x86_64 build), when GE or newer. Blocking (network);
-/// what it finds is kept for Status and Get GE.
+/// what it finds is kept for Status and the download button.
 pub fn ge_check() -> Option<String> {
     let out = Command::new("curl").args(["-fsSL", "-H", "Accept: application/vnd.github+json", "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest"]).output().ok()?;
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
@@ -1047,7 +1048,23 @@ pub fn ge_check() -> Option<String> {
     tag
 }
 
-/// What Get GE downloads: the newest release seen on GitHub, else GE.
+/// "GE-Proton11-15" → "GE-Proton 11-15", as people read it.
+pub fn ge_pretty(name: &str) -> String {
+    match ge_version(name) {
+        Some((a, b)) => format!("GE-Proton {a}-{b}"),
+        None => name.to_string(),
+    }
+}
+
+/// The GE-Proton button, saying what it does: switch to the newest one installed, else download one.
+pub fn ge_action() -> String {
+    match ge().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())) {
+        Some(name) => format!("Switch to {}", ge_pretty(name.trim_end_matches("-x86_64"))),
+        None => format!("Download {}", ge_pretty(&ge_to_get())),
+    }
+}
+
+/// What the download button gets: the newest release seen on GitHub, else GE.
 pub fn ge_to_get() -> String {
     GE_LATEST.lock().unwrap().clone().unwrap_or_else(|| GE.into())
 }
@@ -1072,6 +1089,9 @@ pub fn ge_command(tag: &str) -> Cmd {
     let dest = util::home().join(".local/share/Steam/compatibilitytools.d");
     let body = r#"set -e
 mkdir -p "$1"; cd "$1"
+for d in "$2" "$2-x86_64"; do
+  if [ -x "$d/files/bin/wine" ]; then echo "$2 is installed already ($1/$d)"; exit 0; fi
+done
 echo "downloading $2 (about 600 MB)"
 curl -fL --retry 3 -# -o "$2-x86_64.tar.gz" "$3/$2/$2-x86_64.tar.gz"
 curl -fsSL --retry 3 -o "$2-x86_64.sha512sum" "$3/$2/$2-x86_64.sha512sum"
@@ -1443,10 +1463,15 @@ mod tests {
     #[test]
     fn ge_versions() {
         assert_eq!(ge_version("GE-Proton11-15"), Some((11, 15)));
+        // the folder GE unpacks to since 11
+        assert_eq!(ge_version("GE-Proton11-16-x86_64"), Some((11, 16)));
+        assert_eq!(ge_pretty("GE-Proton11-16-x86_64"), "GE-Proton 11-16");
         assert!(ge_ok("GE-Proton11-15") && ge_ok("GE-Proton11-16") && ge_ok("GE-Proton12-1"));
         assert!(!ge_ok("GE-Proton11-9") && !ge_ok("GE-Proton10-30") && !ge_ok("Proton - Experimental") && !ge_ok("GE-Proton11-15-rc"));
         // a tag that is not GE's never reaches the download script
         assert!(ge_command("x; rm -rf ~").argv.contains(&GE.to_string()));
+        assert_eq!(ge_pretty("GE-Proton11-20"), "GE-Proton 11-20");
+        assert_eq!(ge_pretty("Proton - Experimental"), "Proton - Experimental");
     }
 
     /// Updating GE on the Proton path: the prefix named after the old one becomes the new one's,

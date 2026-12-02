@@ -575,7 +575,8 @@ fn set_wine(st: &mut State, proton: Option<PathBuf>) {
 /// A newer GE-Proton was downloaded: it replaces the one in use, and the prefix moves to it.
 fn ge_updated(st: &mut State, id: &str) {
     let (tag, old) = id.split_once('\t').unwrap_or((id, ""));
-    let new = backend::protons().into_iter().find(|p| p.file_name().is_some_and(|n| n == tag));
+    // its folder: the tag, or the tag with -x86_64 (as GE names them since 11)
+    let new = backend::protons().into_iter().find(|p| p.file_name().is_some_and(|n| runtime::ge_version(&n.to_string_lossy()).is_some() && runtime::ge_version(&n.to_string_lossy()) == runtime::ge_version(tag)));
     let old = Some(PathBuf::from(old)).filter(|p| p.file_name().is_some_and(|n| runtime::ge_version(&n.to_string_lossy()).is_some()));
     let (Some(new), Some(old)) = (new, old) else {
         st.flash(&format!("{tag} is installed: choose it under Runtime"), true);
@@ -1239,7 +1240,7 @@ fn start_next(st: &mut State) {
         }
         "ffx" => Some(runtime::ffx_command(l)),
         "controller" => Some(runtime::ps_xinput_command(l, id == "1")),
-        // id: the release to update to; empty for Get GE (the newest seen, else GE-Proton 11-15)
+        // id: the release to update to; empty for the download button (the newest seen, else GE-Proton 11-15)
         "ge" => Some(runtime::ge_command(&match id.split_once('\t') {
             Some((tag, _)) => tag.to_string(),
             None if id.is_empty() => runtime::ge_to_get(),
@@ -1328,10 +1329,14 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
             message = format!("lsfg-vk cannot use your {dll}: {why}");
         }
     }
-    // a build made: kept for its source and patches (turning one off later puts it back)
-    if ok && mode == "build" {
-        if let Some(b) = st.l.cfg.builds.iter().find(|b| b.id == id).cloned() {
-            runtime::keep_exe(&st.l, &b);
+    // a build made: kept for its source and patches (turning one off later puts it back); its
+    // pipelines counted again (a new translator starts a new folder)
+    if ok && matches!(mode.as_str(), "build" | "patches") {
+        if let Some(b) = st.l.cfg.builds.iter().find(|b| b.id == id || (id == "xmem" && b.kind == "xmem")).cloned() {
+            if mode == "build" {
+                runtime::keep_exe(&st.l, &b);
+            }
+            backend::count_native(&st.l, &b, false);
         }
     }
     if ok {
@@ -1397,7 +1402,12 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
                 }
             }
             "ge" if !id.is_empty() => ge_updated(st, &id),
-            "ge" => use_ge(st),
+            // downloaded: chosen; never downloaded again from here (when it is still not found, that
+            // is said: a loop of downloads came from a folder name not recognised)
+            "ge" => match runtime::ge() {
+                Some(_) => use_ge(st),
+                None => st.flash("GE-Proton was downloaded but Laurel does not find it in Steam's compatibility tools: choose it under Settings → Runtime", false),
+            },
             "controller" => st.prefix_sizes.clear(),
             "splitcache" => {
                 // pipelines made ahead, counted again in each build's own cache
@@ -2650,7 +2660,9 @@ fn new_state() -> State {
     // pipelines made ahead: counted at start only for a build without a count yet (it is counted
     // again after a warm and after a game; on NTFS counting 94k files took seconds)
     for b in l.cfg.builds.clone() {
-        if backend::meta(&l, &b)["pipelines_on_disk"].is_null() {
+        // (and again for a build made since: its folder may be a new one)
+        let m = backend::meta(&l, &b);
+        if m["pipelines_on_disk"].is_null() || util::mtime(l.exe(&b)) > m["pipelines_counted_at"].as_f64().unwrap_or(0.0) {
             backend::count_native(&l, &b, false);
         }
     }
