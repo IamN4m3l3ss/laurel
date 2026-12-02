@@ -522,6 +522,7 @@ git fetch -q origin main
 git reset -q --hard FETCH_HEAD
 shift 2
 for p in "$@"; do apply_patch "$p"; done
+drop_merged_off
 echo "xmem at $(git log -1 --format='%h %s')"
 {}
 {}
@@ -532,7 +533,7 @@ XWIN_ACCEPT_LICENSE=true ./setup.sh"#,
                 ),
                 [vec![x.display().to_string(), s(XMEM_URL)], runtime::enabled_patches(l, "xmem")].concat(),
             ),
-            env: vec![(s("PREFIXES"), runtime::prefixes_dir(l).display().to_string()), (s("NAME"), s("xmem"))],
+            env: vec![(s("PREFIXES"), runtime::prefixes_dir(l).display().to_string()), (s("NAME"), s("xmem")), (s("LAUREL_OFF_PRS"), runtime::off_prs(l, "xmem"))],
             cwd: x,
         }),
         "build" if b.kind == "xmem" => Some(Cmd { argv: vec![x.join("build.sh").display().to_string()], env: vec![], cwd: x }),

@@ -1262,12 +1262,13 @@ if ! git diff --quiet; then
 fi
 git merge -q --ff-only @{{u}}
 for p in "$@"; do apply_patch "$p"; done
+drop_merged_off
 echo "at $(git log -1 --format='%h %s')""#,
                 runtime::APPLY_PATCH
             );
             let mut argv: Vec<String> = vec!["bash".into(), "-c".into(), body, "laurel".into()];
             argv.extend(runtime::enabled_patches(l, &b.id));
-            backend::Cmd { argv, env: vec![], cwd: l.source(b) }
+            backend::Cmd { argv, env: vec![("LAUREL_OFF_PRS".into(), runtime::off_prs(l, &b.id))], cwd: l.source(b) }
         }),
         _ => {
             let b = l.cfg.builds.iter().find(|b| b.id == id).cloned().or_else(|| l.current().cloned());

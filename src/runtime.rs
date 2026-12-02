@@ -678,8 +678,22 @@ apply_patch() {
       fi
       echo "$n no longer applies (the PR or this repo moved on): skipped"; return 0 ;;
   esac
-  # an update goes on: the patch waits (Settings → Runtime → Patches shows it does not apply)
+  # an update goes on: the patch waits (Builds → Patches shows it does not apply)
   echo "$n does not apply to this version: skipped"; return 0
+}
+
+# PRs switched off (LAUREL_OFF_PRS, one per line) are not applied, but one merged since is removed
+drop_merged_off() {
+  local p n pr
+  while IFS= read -r p; do
+    [ -f "$p" ] || continue
+    n=$(basename "$p")
+    if git apply --cached --check -R "$p" 2>/dev/null; then echo "$n (off): merged, in the repo now: removed"; rm -f "$p"; continue; fi
+    pr=$(sed -n 's/^Laurel-PR: //p' "$p" | head -1)
+    if [ -n "$pr" ] && curl -fsS "https://api.github.com/repos/${pr%#*}/pulls/${pr#*#}" 2>/dev/null | grep -q '"merged": *true'; then
+      echo "$n (off): PR merged: removed"; rm -f "$p"
+    fi
+  done <<< "${LAUREL_OFF_PRS:-}"
 }
 "#;
 
@@ -764,7 +778,7 @@ pub fn pr_file(l: &Laurel, target: &str, owner: &str, repo: &str, n: u32) -> Pat
 
 /// Downloads a PR's changes as a patch for a build and checks it applies there (else it is not
 /// kept, and the job says so). The patches job then applies it; it can be turned off or deleted
-/// under Settings → Runtime → Patches.
+/// under Builds → Patches.
 pub fn pr_command(l: &Laurel, target: &str, owner: &str, repo: &str, n: u32) -> Option<Cmd> {
     let src = patch_repo(l, target)?;
     let file = pr_file(l, target, owner, repo, n);
@@ -924,6 +938,11 @@ pub fn patches_pending(l: &Laurel, target: &str) -> bool {
 }
 
 /// The patches of a target that are on, as paths (for xmem's update, which starts from a clean tree).
+/// PR patches switched off, one per line (LAUREL_OFF_PRS): an update removes those merged since.
+pub fn off_prs(l: &Laurel, target: &str) -> String {
+    patches(l, target).into_iter().filter(|p| !p.on && p.name.starts_with("pr-")).map(|p| patch_dir(l, target).join(p.name).display().to_string()).collect::<Vec<_>>().join("\n")
+}
+
 pub fn enabled_patches(l: &Laurel, target: &str) -> Vec<String> {
     patches(l, target).into_iter().filter(|p| p.on).map(|p| patch_dir(l, target).join(p.name).display().to_string()).collect()
 }
@@ -1654,6 +1673,36 @@ mod tests {
         assert!(run().status.success());
         assert_eq!(std::fs::read_to_string(d.join(".git/um-patch")).unwrap(), before);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A PR switched off that is in the repo now (merged) is removed by an update; one that is not
+    /// stays, as does a patch of Laurel's own.
+    #[test]
+    fn merged_prs_switched_off_go() {
+        let dir = std::env::temp_dir().join(format!("laurel-offpr-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&repo).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap().status.success());
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("a"), "2\n").unwrap();
+        std::fs::write(repo.join("b"), "1\n").unwrap();
+        git(&["add", "a", "b"]);
+        git(&["commit", "-qm", "the PR's change is in"]);
+        // merged: a 1 → 2 is in the repo; open: b 1 → 3 is not (no Laurel-PR line, so no network)
+        let merged = dir.join("pr-1.patch");
+        std::fs::write(&merged, "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-1\n+2\n").unwrap();
+        let open = dir.join("pr-2.patch");
+        std::fs::write(&open, "--- a/b\n+++ b/b\n@@ -1 +1 @@\n-1\n+3\n").unwrap();
+        let out = Command::new("bash")
+            .args(["-c", &format!("{APPLY_PATCH}\ndrop_merged_off")])
+            .env("LAUREL_OFF_PRS", format!("{}\n{}", merged.display(), open.display()))
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!merged.exists() && open.exists(), "{}", String::from_utf8_lossy(&out.stdout));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A build kept per patch set: turning a patch off and on again puts back the build made with

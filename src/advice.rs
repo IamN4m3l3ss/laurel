@@ -218,7 +218,7 @@ pub fn explain(lines: &[String]) -> Option<String> {
             Some((cmd, f)) => format!("Upgrade them (`{cmd} {}`, from a newer release if yours has no newer one)", package("mingw-w64-headers", f).unwrap_or("mingw-w64-headers")),
             None => "Upgrade them".to_string(),
         };
-        return Some(format!("Your MinGW-w64 headers are older than 12 (Ubuntu 24.04 and Mint 22 ship 11) and lack PATHCCH_NONE, which vkd3d-proton uses. Laurel's mingw11 patch for xmem works around it: check it is on (Settings → Runtime → Patches), then Set up again. Or: {how}; or run builds without xmem (Settings → Runtime → Windows builds run on: Proton only)."));
+        return Some(format!("Your MinGW-w64 headers are older than 12 (Ubuntu 24.04 and Mint 22 ship 11) and lack PATHCCH_NONE, which vkd3d-proton uses. Laurel's mingw11 patch for xmem works around it: check it is on (Builds → Patches), then Set up again. Or: {how}; or run builds without xmem (Settings → Runtime → Windows builds run on: Proton only)."));
     }
     // a runtime's setup.sh: "install first: clang-cl flex bison"
     if let Some(list) = find(r"install first: ([^\n]+)") {
