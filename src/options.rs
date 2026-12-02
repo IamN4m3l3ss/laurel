@@ -155,6 +155,9 @@ pub fn is_on(b: &Build, d: &Def) -> bool {
 /// Whether a build's code reads a switch (all of them, when nothing is known of the build).
 pub fn readable(d: &Def, catalog: &BTreeMap<String, crate::model::Switch>) -> bool {
     match d.target {
+        // "Make pipelines first": xmem reads VICTORY_WARM now (it took Laurel's change in), a fork
+        // with Laurel's patch VICTORY_START_WARM
+        Target::Var("VICTORY_START_WARM") => catalog.is_empty() || catalog.contains_key("VICTORY_START_WARM") || catalog.contains_key("VICTORY_WARM"),
         Target::Var(v) => catalog.is_empty() || catalog.contains_key(v),
         _ => true,
     }

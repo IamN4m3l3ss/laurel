@@ -25,6 +25,10 @@ pub fn ensure(l: &mut Laurel) {
     if written != shipped {
         let _ = std::fs::write(&shipped_file, written);
     }
+    // xmem took "Make pipelines first" in itself (VICTORY_WARM): Laurel's patch for it goes
+    if read(l.xmem().join("apps/victory/src/run.rs")).contains("VICTORY_WARM\")") {
+        let _ = std::fs::remove_file(dir.join("start-warm.patch"));
+    }
     let hud = l.home.join("hud-stats.sh");
     if read(&hud) != HUD {
         let _ = std::fs::write(&hud, HUD);
@@ -74,5 +78,76 @@ fn shared_saves(l: &Laurel) {
             let _ = std::fs::rename(&z, l.home.join("backups").join(z.file_name().unwrap()));
         }
         let _ = std::fs::remove_dir(&dir);
+    }
+}
+
+/// Laurel's xmem patches for xmem's forks too (builds with a runtime of their own): the fork's code
+/// is xmem's with changes, so they usually apply (pipeline recording made optional, warm on a cache
+/// without a used list, …). Each one that applies is added to the build's patches once (one
+/// deleted stays deleted); one that does not apply yet is tried again at the next start.
+pub fn ship_to_forks(l: &Laurel) {
+    for b in l.cfg.builds.iter().filter(|b| b.kind == "repo") {
+        let src = l.source(b);
+        if !crate::runtime::has_own(&src) || !src.join(".git").exists() {
+            continue;
+        }
+        let dir = l.home.join("patches").join(&b.id);
+        let shipped_file = dir.join(".shipped");
+        let shipped = read(&shipped_file);
+        let mut written = shipped.clone();
+        for (name, text) in PATCHES {
+            if shipped.lines().any(|n| n == *name) {
+                continue;
+            }
+            let _ = std::fs::create_dir_all(&dir);
+            let tmp = dir.join(format!(".{name}.check"));
+            let _ = std::fs::write(&tmp, text);
+            let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&src).args(args).arg(&tmp).output().is_ok_and(|o| o.status.success());
+            if git(&["apply", "--check"]) {
+                let _ = std::fs::write(dir.join(name), text);
+                written.push_str(&format!("{name}\n"));
+            } else if git(&["apply", "--check", "-R"]) {
+                // in the fork already
+                written.push_str(&format!("{name}\n"));
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
+        if written != shipped {
+            let _ = std::fs::write(&shipped_file, written);
+        }
+    }
+}
+
+/// Repos on a drive that keeps no Unix permissions (NTFS, exFAT, FAT: every file shows as
+/// executable there): git is told to leave permissions out, or every file counts as changed
+/// (an update then stops at "local changes", and patches look like they touch everything).
+pub fn git_file_modes(l: &Laurel) {
+    let mut repos = vec![l.xmem()];
+    repos.extend(l.cfg.builds.iter().filter(|b| b.kind == "repo").map(|b| l.source(b)));
+    for r in repos.into_iter().filter(|r| r.join(".git").exists()) {
+        let fs = std::process::Command::new("stat").args(["-f", "-L", "-c", "%T"]).arg(&r).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        if ["fuseblk", "ntfs", "ntfs3", "exfat", "vfat", "msdos"].contains(&fs.as_str()) {
+            let _ = std::process::Command::new("git").arg("-C").arg(&r).args(["config", "core.fileMode", "false"]).status();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On this PC's xmem fork (LAUREL_FORK_TEST=its repo): Laurel's xmem patches that apply to it are
+    /// shipped to its patch folder (in a Laurel folder of the test's; the fork is only read).
+    #[test]
+    fn ships_xmem_patches_to_a_fork() {
+        let Some(fork) = std::env::var_os("LAUREL_FORK_TEST").map(std::path::PathBuf::from) else { return };
+        let home = std::env::temp_dir().join(format!("laurel-fork-test-{}", std::process::id()));
+        let mut l = Laurel { home: home.clone(), cfg: Default::default() };
+        l.cfg.builds.push(Build { id: "fork".into(), name: "fork".into(), kind: "repo".into(), source: fork.display().to_string(), ..Default::default() });
+        ship_to_forks(&l);
+        let shipped: Vec<String> = std::fs::read_dir(home.join("patches/fork")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".patch")).collect();
+        eprintln!("shipped: {shipped:?}");
+        assert!(shipped.contains(&"pipeline-book.patch".to_string()));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

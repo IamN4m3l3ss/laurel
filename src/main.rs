@@ -1313,6 +1313,8 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
                 }
             }
             "clone" | "getxmem" => {
+                // a fork of xmem just added gets Laurel's xmem patches (applied by the next start)
+                let added_forks = mode == "clone";
                 if mode == "getxmem" {
                     st.l.cfg.xmem_dir = st.l.home.join("xmem").display().to_string();
                     backend::first_conf(&st.l, &st.l.xmem());
@@ -1321,6 +1323,16 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
                 }
                 let added = st.l.discover();
                 st.l.save();
+                if added_forks {
+                    firstrun::git_file_modes(&st.l);
+                    firstrun::ship_to_forks(&st.l);
+                    let ids: Vec<String> = st.l.cfg.builds.iter().filter(|b| added.contains(&b.name)).map(|b| b.id.clone()).collect();
+                    for id in ids {
+                        if runtime::patches_pending(&st.l, &id) {
+                            st.queue.push_back(("patches".into(), id));
+                        }
+                    }
+                }
                 if st.l.cfg.auto_build {
                     let new: Vec<String> = st.l.cfg.builds.iter().filter(|b| added.contains(&b.id) && runtime::fits(&st.l, b)).map(|b| b.id.clone()).collect();
                     for id in new {
@@ -2567,6 +2579,8 @@ fn new_state() -> State {
     let _ = first;
     firstrun::ensure(&mut l);
     l.discover();
+    firstrun::git_file_modes(&l);
+    firstrun::ship_to_forks(&l);
     l.save();
     // the prefix in use was made with the Wine set now (as good a guess as there is, once)
     if runtime::prefix(&l).join("system.reg").exists() {
@@ -2835,9 +2849,15 @@ fn main() -> Result<(), slint::PlatformError> {
         if st.l.shared_cache().is_some() {
             st.queue.push_back(("splitcache".into(), String::new()));
         }
-        // a patch Laurel ships, turned on and not in xmem yet (new in this version): applied now
+        // a patch Laurel ships, turned on and not in xmem (or a fork of it) yet: applied now
         if runtime::xmem_patches_pending(&st.l) {
             st.queue.push_back(("patches".into(), "xmem".into()));
+        }
+        let ids: Vec<String> = st.l.cfg.builds.iter().filter(|b| b.kind == "repo").map(|b| b.id.clone()).collect();
+        for id in ids {
+            if runtime::patches_pending(&st.l, &id) {
+                st.queue.push_back(("patches".into(), id));
+            }
         }
         if !st.queue.is_empty() {
             start_next(&mut st);

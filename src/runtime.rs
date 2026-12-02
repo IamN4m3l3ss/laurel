@@ -676,7 +676,8 @@ apply_patch() {
       fi
       echo "$n no longer applies (the PR or this repo moved on): skipped"; return 0 ;;
   esac
-  echo "$n does not apply"; git apply "$p"
+  # an update goes on: the patch waits (Settings → Runtime → Patches shows it does not apply)
+  echo "$n does not apply to this version: skipped"; return 0
 }
 "#;
 
@@ -800,7 +801,12 @@ pub fn touches_code(patch: &Path) -> bool {
 
 /// xmem has a patch that is on and applies but is not in it (a git checkout).
 pub fn xmem_patches_pending(l: &Laurel) -> bool {
-    l.xmem().join(".git").exists() && patches(l, "xmem").iter().any(|p| p.on && p.state == "not applied")
+    patches_pending(l, "xmem")
+}
+
+/// A target (xmem, a build) has a patch that is on and applies but is not in it.
+pub fn patches_pending(l: &Laurel, target: &str) -> bool {
+    patch_repo(l, target).is_some_and(|r| r.join(".git").exists()) && patches(l, target).iter().any(|p| p.on && p.state == "not applied")
 }
 
 /// The patches of a target that are on, as paths (for xmem's update, which starts from a clean tree).

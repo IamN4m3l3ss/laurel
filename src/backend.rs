@@ -247,6 +247,43 @@ pub fn set_conf_at(root: &Path, key: &str, value: Option<&str>) {
     let _ = std::fs::write(path, text);
 }
 
+/// The runtime's parts built from other patches than its setup.sh has now (Mesa, vkd3d-proton):
+/// its update changed them and its setup did not run since (an update that stopped half way). As
+/// setup.sh stamps them: "<pinned version> <sha256 of the patch and its sub-patches>  -".
+pub fn runtime_stale(root: &Path) -> Vec<&'static str> {
+    let setup = read(root.join("setup.sh"));
+    let mut stale = vec![];
+    for (name, var) in [("mesa", "MESA"), ("vkd3d", "VKD3D")] {
+        let built = read(root.join("deps").join(name).join(".git/um-stamp"));
+        if built.trim().is_empty() {
+            continue;
+        }
+        let Some(pin) = setup.lines().find_map(|l| l.strip_prefix(&format!("{var}=("))).and_then(|v| v.trim_end_matches(')').split_whitespace().nth(1).map(String::from)) else { continue };
+        let mut subs: Vec<PathBuf> = std::fs::read_dir(root.join("patches"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            // "<name>.*.patch" (as setup.sh's glob): not "<name>.patch" itself
+            .filter(|p| p.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                n.starts_with(&format!("{name}.")) && n.ends_with(".patch") && n != format!("{name}.patch")
+            }))
+            .collect();
+        subs.sort();
+        let mut h = Sha256::new();
+        h.update(std::fs::read(root.join("patches").join(format!("{name}.patch"))).unwrap_or_default());
+        for s in subs {
+            h.update(std::fs::read(s).unwrap_or_default());
+        }
+        let want = format!("{pin} {:x}  -", h.finalize());
+        if built.trim() != want {
+            stale.push(if name == "mesa" { "Mesa (RADV)" } else { "vkd3d-proton" });
+        }
+    }
+    stale
+}
+
 /// xmem is set up (also how an AMD setup from before the card choice is recognised).
 pub fn runtime_built(l: &Laurel) -> bool {
     built_at(&l.xmem())
@@ -384,6 +421,12 @@ pub fn vars(b: &Build) -> Vec<(String, String)> {
     for kv in b.extra.split_whitespace() {
         if let Some((k, val)) = kv.split_once('=') {
             v.push((k.into(), val.into()));
+        }
+    }
+    // "Make pipelines first" off: by both names (xmem's own VICTORY_WARM, Laurel's patch's)
+    if let Some(w) = b.values.get("VICTORY_START_WARM").filter(|w| !w.is_empty()) {
+        if !b.values.contains_key("VICTORY_WARM") {
+            v.push(("VICTORY_WARM".into(), w.clone()));
         }
     }
     v
@@ -926,6 +969,8 @@ pub fn checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
     let radv_missing = off.contains(&"RADV") && runtime::system_radv().is_none();
     let detail = if own && !built {
         "its own runtime (its patches) is not set up yet".to_string()
+    } else if !runtime_stale(&x).is_empty() {
+        format!("{} built from older patches than it has now: Set up builds it again", runtime_stale(&x).join(" and "))
     } else if own {
         "its own runtime: RADV, vkd3d-proton and Wine with its patches".into()
     } else if !built {
@@ -937,7 +982,8 @@ pub fn checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
     } else {
         format!("xmem · stock {} (Settings → Runtime)", off.join(", "))
     };
-    out.push(row("runtime", built && !radv_missing, "Runtime", detail, if built { "" } else { "Set up" }));
+    let stale = built && !runtime_stale(&x).is_empty();
+    out.push(row("runtime", built && !radv_missing && !stale, "Runtime", detail, if !built || stale { "Set up" } else { "" }));
     let conf = run_conf(l);
     if conf.lines().any(|line| line.trim() == "USE_SYSTEM_WINE=1") {
         let ver = system_wine();
@@ -1116,6 +1162,28 @@ mod branch_tests {
         assert!(!o.status.success() && String::from_utf8_lossy(&o.stdout).contains("local changes"));
         assert_eq!(std::fs::read_to_string(clone.join("a")).unwrap(), "mine");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod stale_tests {
+    use super::*;
+
+    /// A part built from the patches setup.sh has: not stale; its patch changed since: stale.
+    #[test]
+    fn runtime_parts_built_from_older_patches() {
+        let root = std::env::temp_dir().join(format!("laurel-stale-test-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("patches")).unwrap();
+        std::fs::create_dir_all(root.join("deps/mesa/.git")).unwrap();
+        std::fs::write(root.join("setup.sh"), "MESA=(https://x/mesa.git mesa-26.3.1)\n").unwrap();
+        std::fs::write(root.join("patches/mesa.patch"), "one").unwrap();
+        // as setup.sh stamps it: the pin, then sha256sum of the patch ("<hash>  -")
+        let stamp = |patch: &str| format!("mesa-26.3.1 {:x}  -\n", Sha256::digest(patch.as_bytes()));
+        std::fs::write(root.join("deps/mesa/.git/um-stamp"), stamp("one")).unwrap();
+        assert!(runtime_stale(&root).is_empty());
+        std::fs::write(root.join("patches/mesa.patch"), "two").unwrap();
+        assert_eq!(runtime_stale(&root), vec!["Mesa (RADV)"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
