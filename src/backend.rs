@@ -129,12 +129,14 @@ pub fn count_native(l: &Laurel, b: &Build, just_ran: bool) {
         // last added to, when that was after the build. The fingerprint in a folder's name changes
         // with the translator and the driver, so a new build often starts a new one: the folder once
         // remembered is not taken on trust (it kept an old build's 94k counted for new ones).
-        let active = newest_log(l, b)
-            .filter(|(_, t)| *t >= exe_t)
-            .and_then(|(p, _)| native_named(&read(&p)))
-            .map(|n| l.cache(b).join("pipelines").join(n))
-            .filter(|d| d.is_dir())
-            .or_else(|| native_dir(l, b).filter(|d| folder_time(d) >= exe_t));
+        let pipes = l.cache(b).join("pipelines");
+        // 1. the folder recorded for this very build (its source and patches: one put back too)
+        let recorded = runtime::build_key(l, b).and_then(|k| meta(l, b)["native_for"][&k].as_str().map(|n| pipes.join(n))).filter(|d| d.is_dir());
+        // 2. the folder written to since the build was made (a warm or a run writes only its own)
+        let written = || newest_written(&pipes).filter(|(_, t)| *t >= exe_t).map(|(d, _)| d);
+        // 3. the one its last run's log names
+        let logged = || newest_log(l, b).filter(|(_, t)| *t >= exe_t).and_then(|(p, _)| native_named(&read(&p))).map(|n| pipes.join(n)).filter(|d| d.is_dir());
+        let active = recorded.or_else(written).or_else(logged);
         match active {
             Some(d) => {
                 let n = count_pso(&d);
@@ -229,6 +231,11 @@ fn folder_time(d: &Path) -> f64 {
     std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| util::mtime(e.path())).fold(util::mtime(d), f64::max)
 }
 
+/// The native folder written to last (path, when): by the subfolders the pipelines go in.
+fn newest_written(pipes: &Path) -> Option<(PathBuf, f64)> {
+    std::fs::read_dir(pipes).ok()?.flatten().map(|e| e.path()).filter(|d| d.is_dir() && d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("native-"))).map(|d| { let t = folder_time(&d); (d, t) }).max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+}
+
 /// The build's newest game log (path, time).
 fn newest_log(l: &Laurel, b: &Build) -> Option<(PathBuf, f64)> {
     std::fs::read_dir(l.logs(b)).ok()?.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("run-"))).map(|p| { let t = util::mtime(&p); (p, t) }).max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
@@ -246,8 +253,9 @@ pub fn note_warm_line(l: &Laurel, b: &Build, line: &str) -> bool {
     }
     let re = regex::Regex::new(r"(\d+) of (\d+) native pipelines on disk").unwrap();
     if let Some(c) = re.captures(line) {
-        let nd = native_dir(l, b).map(|d| d.file_name().unwrap().to_string_lossy().to_string());
-        set_meta(l, b, &[("pipelines_on_disk", json!(c[1].parse::<u64>().unwrap_or(0))), ("pipelines_known", json!(c[2].parse::<u64>().unwrap_or(0))), ("native_dir", json!(nd))]);
+        // the folder this warm is writing (the build's own)
+        let nd = newest_written(&l.cache(b).join("pipelines")).or_else(|| native_dir(l, b).map(|d| (d, 0.0))).map(|(d, _)| d.file_name().unwrap().to_string_lossy().to_string());
+        set_meta(l, b, &[("pipelines_on_disk", json!(c[1].parse::<u64>().unwrap_or(0))), ("pipelines_known", json!(c[2].parse::<u64>().unwrap_or(0))), ("native_dir", json!(nd)), ("pipelines_new_build", json!(false))]);
         return true;
     }
     false
@@ -1441,6 +1449,21 @@ mod hud_tests {
         set_meta(&l, &b, &[("native_dir", json!("native-x-now")), ("native_for", json!({"k1": "native-x-pr", "gone": "native-x-old"}))]);
         assert_eq!(old_pipelines(&l, &b), vec![pipes.join("native-x-old")]);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The folder a warm or run writes to is the build's: the one whose subfolders changed last.
+    #[test]
+    fn folder_written_last() {
+        let dir = std::env::temp_dir().join(format!("laurel-written-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for n in ["native-a", "native-b"] {
+            std::fs::create_dir_all(dir.join(n).join("00")).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        // a pipeline made in a's subfolder: a's newer, though b's own folder was made last
+        std::fs::write(dir.join("native-a/00/x.pso"), "p").unwrap();
+        assert_eq!(newest_written(&dir).map(|(d, _)| d), Some(dir.join("native-a")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The pipeline folder a run used, read from its log: the last one named.
