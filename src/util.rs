@@ -35,6 +35,15 @@ pub fn laurel_home() -> PathBuf {
     home().join("Laurel")
 }
 
+/// At most `n` characters of a text, "…" added when cut (cut on a character, not a byte: slicing
+/// "…" or "é" in half panicked).
+pub fn clip(s: &str, n: usize) -> String {
+    match s.char_indices().nth(n) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
 pub fn read(p: impl AsRef<Path>) -> String {
     std::fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
 }
@@ -156,4 +165,14 @@ pub fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Opens a folder or file with the desktop's handler.
 pub fn open(p: impl AsRef<Path>) {
     let _ = std::process::Command::new("xdg-open").arg(p.as_ref()).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn clip_cuts_on_characters() {
+        assert_eq!(super::clip("abc", 5), "abc");
+        assert_eq!(super::clip("ééé", 2), "éé…");
+        assert_eq!(super::clip("a…b…c", 3), "a…b…");
+    }
 }

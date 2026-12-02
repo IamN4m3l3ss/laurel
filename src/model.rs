@@ -259,7 +259,8 @@ impl Laurel {
     }
 
     pub fn unique_id(&self, name: &str) -> String {
-        let base = util::slug(name);
+        // never empty: a build's id names its cache and logs folders (an empty one, all of them)
+        let base = Some(util::slug(name)).filter(|s| !s.is_empty()).unwrap_or_else(|| "build".into());
         let mut id = base.clone();
         let mut n = 2;
         while id == SHARED_CACHE || self.cfg.builds.iter().any(|b| b.id == id) {

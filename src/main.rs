@@ -213,7 +213,11 @@ impl State {
         }
     }
 
+    /// Queues a job, once: one already waiting (a button pressed twice) is not queued again.
     fn enqueue(&mut self, mode: &str, build: &str) {
+        if self.queue.iter().any(|(m, b)| m == mode && b == build) {
+            return;
+        }
         self.queue.push_back((mode.into(), build.into()));
     }
 }
@@ -288,7 +292,7 @@ fn opt_row(st: &mut State, d: &options::Def, b: &Build, cat: &Catalog) -> Option
             o.kind = 3;
             o.action = ss("Check lsfg-vk");
             let short = why.split(':').last().unwrap_or(&why).trim().to_string();
-            o.note = ss(if short.len() > 60 { format!("{}…", &short[..60]) } else { short });
+            o.note = ss(util::clip(&short, 60));
             return Some(o);
         }
     }
@@ -1267,6 +1271,8 @@ echo "at $(git log -1 --format='%h %s')""#,
     let Some(cmd) = cmd else {
         st.flash(&format!("{mode}: not available here"), false);
         st.queue.clear();
+        // (the game was to start after these: not now)
+        st.play_after = None;
         return;
     };
     let total = st.l.cfg.builds.iter().find(|b| b.id == id).map(|b| backend::meta(&st.l, b)["shader_total"].as_u64().unwrap_or(26000)).unwrap_or(26000);
@@ -1753,8 +1759,9 @@ fn tick(app: &App, st: &mut State) {
             changed = true;
             // a run that ended may have made pipelines (at its start, or as it went): counted again
             if st.game_state == "idle" {
-                // what the game left running in its namespace (Wine's services, its wineserver)
-                let n = backend::reap(&st.l);
+                // what the game left running in its namespace (Wine's services, its wineserver); not
+                // while a job runs (shaders and warm run Wine in a namespace of their own too)
+                let n = if st.busy() { 0 } else { backend::reap(&st.l) };
                 if n > 0 {
                     st.note(&format!("ended {n} Wine session(s) the game left running"));
                 }
@@ -2494,8 +2501,11 @@ fn wire(app: &App, s: &S) {
             } else {
                 st.l.cfg.ignored.push(gone.source.clone());
             }
-            let _ = std::fs::remove_dir_all(home.join("cache").join(&gone.id));
-            let _ = std::fs::remove_dir_all(home.join("builds").join(&gone.id));
+            // (an id that is empty or a path would name all of cache/ or builds/, or more)
+            if !gone.id.is_empty() && !gone.id.contains(['/', '\\']) && gone.id != ".." && gone.id != "." && gone.id != model::SHARED_CACHE {
+                let _ = std::fs::remove_dir_all(home.join("cache").join(&gone.id));
+                let _ = std::fs::remove_dir_all(home.join("builds").join(&gone.id));
+            }
             if st.l.cfg.current == gone.id {
                 st.l.cfg.current = st.l.cfg.builds.first().map(|b| b.id.clone()).unwrap_or_default();
             }

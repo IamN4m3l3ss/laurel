@@ -556,6 +556,8 @@ if [ "$colon" = no ]; then
 ' | while read -r p; do
     [ -L "$p" ] && continue
     dest="$keep/$(printf '%s' "${p#$real/}" | tr '/' '_')"
+    # one of that name there already (a move before): a name of its own, not inside that one
+    if [ -e "$dest" ]; then dest="$dest-$(date +%s)"; fi
     case "$(df --output=source "$p" | tail -1)" in "$(df --output=source "$keep" | tail -1)") mv "$p" "$dest" ;; *) cp -a "$p" "$dest"; rm -rf "$p" ;; esac
     ln -s "$dest" "$p"; echo "prefix kept: ${p#$real/}"
   done
@@ -612,7 +614,7 @@ pub fn zrox_command(l: &Laurel, b: &Build) -> Option<Cmd> {
     if !l.cfg.zrox || !exe.exists() {
         return None;
     }
-    let wait = r#"for i in $(seq 1 300); do pgrep -f '(victory|whiplash-nvidia)\.exe (run|play)' >/dev/null && break; sleep 1; done"#;
+    let wait = r#"for i in $(seq 1 300); do pgrep -f '\.exe (run|play) [^ ]*\.exe' >/dev/null && break; sleep 1; done"#;
     if kind(l, b) == Kind::Plain {
         let game = nv_command(l, b, "play")?;
         let mut env = game.env;
@@ -632,7 +634,7 @@ pub fn zrox_command(l: &Laurel, b: &Build) -> Option<Cmd> {
 sleep 3
 me=$(readlink /proc/self/ns/user)
 target=""
-for pid in $(pgrep -f '(victory|whiplash-nvidia)\.exe (run|play)'); do
+for pid in $(pgrep -f '\.exe (run|play) [^ ]*\.exe'); do
   ns=$(readlink /proc/$pid/ns/user 2>/dev/null) || continue
   if [ "$ns" != "$me" ]; then target=$pid; break; fi
 done
@@ -679,6 +681,24 @@ apply_patch() {
   # an update goes on: the patch waits (Settings → Runtime → Patches shows it does not apply)
   echo "$n does not apply to this version: skipped"; return 0
 }
+"#;
+
+/// Before a runtime's setup.sh (bash, run in the runtime's folder): xmem's patched() compares full
+/// object ids since env.sh 16b8452, and a source set up before that recorded its patch with short
+/// ones: the same changes then read as "deps/mesa has changes the patch does not" and setup
+/// stopped. A recording that is exactly those changes in the short form is written again in the
+/// full one; anything else (someone's own edits) is left for setup.sh to stop on, as it means to.
+pub const MIGRATE_UM_PATCH: &str = r#"
+for d in deps/*/; do
+  [ -f "$d.git/um-patch" ] || continue
+  grep -qE '^index [0-9a-f]{7,12}\.\.[0-9a-f]{7,12}' "$d.git/um-patch" || continue
+  short=$( { git -C "$d" diff --ignore-submodules=dirty HEAD; git -C "$d" submodule -q foreach --recursive 'git diff --ignore-submodules=dirty HEAD'; } | sha256sum)
+  if [ "$short" = "$(sha256sum < "$d.git/um-patch")" ]; then
+    { git -C "$d" diff --full-index --ignore-submodules=dirty HEAD; git -C "$d" submodule -q foreach --recursive 'git diff --full-index --ignore-submodules=dirty HEAD'; } > "$d.git/um-patch.new"
+    mv "$d.git/um-patch.new" "$d.git/um-patch"
+    echo "${d%/}: its recorded patch written with full object ids (as setup.sh compares them now)"
+  fi
+done
 "#;
 
 // ------------------------------------------------------------------------------- pull requests
@@ -1508,6 +1528,36 @@ mod tests {
             let _ = std::fs::remove_dir_all(&to2);
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A runtime source's patch recorded with short object ids (before xmem's env.sh 16b8452) is
+    /// written again with full ones when it is exactly the changes there; an edit of someone's
+    /// beyond it is left (setup.sh then stops, as it means to).
+    #[test]
+    fn old_patch_recordings() {
+        let root = std::env::temp_dir().join(format!("laurel-um-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let d = root.join("deps/mesa");
+        std::fs::create_dir_all(&d).unwrap();
+        let git = |args: &[&str]| Command::new("git").arg("-C").arg(&d).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
+        git(&["init", "-q"]);
+        std::fs::write(d.join("a"), "1\n").unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "-qm", "one"]);
+        std::fs::write(d.join("a"), "2\n").unwrap();
+        // as the older setup.sh recorded it
+        std::fs::write(d.join(".git/um-patch"), git(&["diff", "HEAD"]).stdout).unwrap();
+        let run = || Command::new("bash").args(["-c", &format!("set -e\n{MIGRATE_UM_PATCH}")]).current_dir(&root).output().unwrap();
+        assert!(run().status.success());
+        let full = String::from_utf8_lossy(&git(&["diff", "--full-index", "HEAD"]).stdout).to_string();
+        assert_eq!(std::fs::read_to_string(d.join(".git/um-patch")).unwrap(), full);
+        // someone's edit beyond the patch: the recording stays as it was
+        std::fs::write(d.join(".git/um-patch"), git(&["diff", "HEAD"]).stdout).unwrap();
+        let before = std::fs::read_to_string(d.join(".git/um-patch")).unwrap();
+        std::fs::write(d.join("a"), "3\n").unwrap();
+        assert!(run().status.success());
+        assert_eq!(std::fs::read_to_string(d.join(".git/um-patch")).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A patch turned on is applied, turned off is taken back, and the rest of the repo is left alone.

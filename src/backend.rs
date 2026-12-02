@@ -500,7 +500,11 @@ pub fn command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
         argv
     };
     match mode {
-        "setup" => Some(Cmd { argv: vec![x.join("setup.sh").display().to_string()], env: vec![(s("XWIN_ACCEPT_LICENSE"), s("true"))], cwd: x }),
+        "setup" => Some(Cmd {
+            argv: vec![s("bash"), s("-c"), format!("set -e\n{}\nexec ./setup.sh", runtime::MIGRATE_UM_PATCH)],
+            env: vec![(s("XWIN_ACCEPT_LICENSE"), s("true"))],
+            cwd: x,
+        }),
         "update" => Some(Cmd {
             argv: script(
                 &format!(
@@ -515,8 +519,10 @@ git reset -q --hard FETCH_HEAD
 shift 2
 for p in "$@"; do apply_patch "$p"; done
 echo "xmem at $(git log -1 --format='%h %s')"
+{}
 XWIN_ACCEPT_LICENSE=true ./setup.sh"#,
-                    runtime::APPLY_PATCH
+                    runtime::APPLY_PATCH,
+                    runtime::MIGRATE_UM_PATCH
                 ),
                 [vec![x.display().to_string(), s(XMEM_URL)], runtime::enabled_patches(l, "xmem")].concat(),
             ),
@@ -600,14 +606,16 @@ pub fn hud_config(level: &str, stats: &Path, logs: &Path, fg: u32, fsr: bool, up
     let standard = "fps\nframetime\nframe_timing\ngpu_stats\ncpu_stats\nvram\nram\n";
     let detailed = "gpu_temp\ngpu_core_clock\ngpu_power\ncpu_temp\ncpu_mhz\nswap\nprocmem\n";
     let full = "gpu_mem_clock\ngpu_fan\ncore_load\nio_read\nio_write\nwine\nvulkan_driver\nresolution\nshow_fps_limit\nframe_count\n";
+    // MangoHud runs exec= through a shell: paths quoted (a Laurel folder with a space in it)
+    let (stats_q, logs_q) = (sh_quote(&stats.display().to_string()), sh_quote(&logs.display().to_string()));
     let game = if stats.exists() {
-        format!("custom_text=Draws\nexec={0} drawn {1}\ncustom_text=Dropped\nexec={0} dropped {1}\n", stats.display(), logs.display())
+        format!("custom_text=Draws\nexec={stats_q} drawn {logs_q}\ncustom_text=Dropped\nexec={stats_q} dropped {logs_q}\n")
     } else {
         String::new()
     };
     // on every level: frame generation's output and multiplier ("off" without it), the upscaling
     let fg_row = if fg > 1 && stats.exists() {
-        format!("custom_text={}\nexec={} fg {} {fg}\n", if fsr { "FG (FSR)" } else { "FG" }, stats.display(), logs.display())
+        format!("custom_text={}\nexec={stats_q} fg {logs_q} {fg}\n", if fsr { "FG (FSR)" } else { "FG" })
     } else {
         "custom_text=FG\nexec=echo off\n".to_string()
     };
@@ -714,7 +722,6 @@ pub fn reap(l: &Laurel) -> usize {
         return 0;
     }
     let me = std::fs::read_link("/proc/self/ns/user").ok();
-    let home = std::fs::canonicalize(&l.home).unwrap_or(l.home.clone());
     let mut done: Vec<std::path::PathBuf> = vec![];
     let mut n = 0;
     for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
@@ -729,8 +736,7 @@ pub fn reap(l: &Laurel) -> usize {
         let env = std::fs::read(e.path().join("environ")).unwrap_or_default();
         let var = |k: &str| env.split(|b| *b == 0).find_map(|kv| kv.strip_prefix(format!("{k}=").as_bytes()).map(|v| String::from_utf8_lossy(v).to_string()));
         let (Some(prefix), Some(server)) = (var("WINEPREFIX"), var("WINESERVER").or_else(|| var("WINESERVER_BIN"))) else { continue };
-        let real = std::fs::canonicalize(&prefix).unwrap_or(prefix.clone().into());
-        if !real.starts_with(&home) {
+        if !laurel_prefix(l, &prefix) {
             continue;
         }
         let ok = Command::new("nsenter")
@@ -751,11 +757,23 @@ pub fn reap(l: &Laurel) -> usize {
     n
 }
 
+/// A prefix of Laurel's (where Wine sessions may be ended): in its folder, in its prefixes folder or
+/// where prefixes are kept off an NTFS drive (both may be links elsewhere), or one a build runs in.
+fn laurel_prefix(l: &Laurel, prefix: &str) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or(p.to_path_buf());
+    let p = real(Path::new(prefix));
+    [l.home.clone(), runtime::prefixes_dir(l), util::data_home().join("laurel-prefixes")].iter().any(|d| p.starts_with(real(d)))
+        || l.cfg.builds.iter().any(|b| real(&runtime::prefix_for(l, b)) == p)
+}
+
+/// A game a build runs, as its command line shows it (pgrep -f): the build's exe (whatever it is
+/// called: a fork names it its own way) started with run or play and the game's .exe.
+pub const GAME_PROCESS: &str = r"\.exe (run|play) [^ ]*\.exe";
+
 /// Stop: like reap, also while the game runs (it is what is being stopped).
 fn reap_running(l: &Laurel) {
     let me = std::fs::read_link("/proc/self/ns/user").ok();
-    let home = std::fs::canonicalize(&l.home).unwrap_or(l.home.clone());
-    let out = Command::new("pgrep").args(["-f", r"(victory|whiplash-nvidia)\.exe (run|play)"]).output().ok();
+    let out = Command::new("pgrep").args(["-f", GAME_PROCESS]).output().ok();
     for pid in out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default().split_whitespace() {
         let p = std::path::Path::new("/proc").join(pid);
         if std::fs::read_link(p.join("ns/user")).ok() == me {
@@ -764,7 +782,7 @@ fn reap_running(l: &Laurel) {
         let env = std::fs::read(p.join("environ")).unwrap_or_default();
         let var = |k: &str| env.split(|b| *b == 0).find_map(|kv| kv.strip_prefix(format!("{k}=").as_bytes()).map(|v| String::from_utf8_lossy(v).to_string()));
         if let (Some(prefix), Some(server)) = (var("WINEPREFIX"), var("WINESERVER").or_else(|| var("WINESERVER_BIN"))) {
-            if std::fs::canonicalize(&prefix).unwrap_or(prefix.clone().into()).starts_with(&home) {
+            if laurel_prefix(l, &prefix) {
                 let _ = Command::new("nsenter").args(["-t", pid, "-U", "-m", "-n", "--preserve-credentials", "-S", "0", "-G", "0"]).arg(&server).arg("-k").env("WINEPREFIX", &prefix).status();
             }
         }
@@ -787,7 +805,7 @@ pub fn stop(l: &Laurel) {
 
 pub fn game_running() -> bool {
     // run: xmem's way; play: the NVIDIA fork's
-    Command::new("pgrep").args(["-f", r"(victory|whiplash-nvidia)\.exe (run|play)"]).stdout(Stdio::null()).status().is_ok_and(|s| s.success())
+    Command::new("pgrep").args(["-f", GAME_PROCESS]).stdout(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 pub fn latest_log(l: &Laurel, b: &Build) -> Option<PathBuf> {

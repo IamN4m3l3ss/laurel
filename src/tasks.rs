@@ -102,7 +102,7 @@ impl Job {
             } else if ok {
                 format!("done in {} min {} s", secs / 60, secs % 60)
             } else {
-                format!("failed: {}", if last.len() > 140 { &last[..140] } else { &last })
+                format!("failed: {}", crate::util::clip(&last, 140))
             };
             push(Event::Done { ok, message });
         });

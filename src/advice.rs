@@ -150,7 +150,8 @@ pub fn mingw_headers_ok() -> Option<bool> {
     use std::time::{Duration, Instant};
     static LAST: Mutex<Option<(Instant, Option<bool>)>> = Mutex::new(None);
     if let Some((at, v)) = *LAST.lock().unwrap() {
-        if at.elapsed() < Duration::from_secs(60) {
+        // (a compile: not every minute while a game runs)
+        if at.elapsed() < Duration::from_secs(600) {
             return v;
         }
     }

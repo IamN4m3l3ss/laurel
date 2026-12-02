@@ -66,8 +66,10 @@ fn shared_saves(l: &Laurel) {
                 let _ = std::fs::rename(&t, &target);
             } else {
                 let build = old.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let _ = crate::saves::backup(&old, &name.to_string_lossy(), &l.home.join("backups"), &format!("{build}-own-saves"));
-                let _ = std::fs::remove_dir_all(&t);
+                // its own saves go only once they are in a backup
+                if crate::saves::backup(&old, &name.to_string_lossy(), &l.home.join("backups"), &format!("{build}-own-saves")).is_ok() {
+                    let _ = std::fs::remove_dir_all(&t);
+                }
             }
         }
         let _ = std::fs::remove_dir(&old);
@@ -136,6 +138,8 @@ pub fn git_file_modes(l: &Laurel) {
         let fs = std::process::Command::new("findmnt").args(["-no", "FSTYPE", "--target"]).arg(&r).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
         if ["fuseblk", "ntfs", "ntfs3", "exfat", "vfat", "msdos"].contains(&fs.as_str()) {
             let _ = std::process::Command::new("git").arg("-C").arg(&r).args(["config", "core.fileMode", "false"]).status();
+            // its submodules each have their own (vkd3d-proton's dxil-spirv, SPIRV-Tools, …)
+            let _ = std::process::Command::new("git").arg("-C").arg(&r).args(["submodule", "-q", "foreach", "--recursive", "git config core.fileMode false"]).status();
         }
     }
 }
