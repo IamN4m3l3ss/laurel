@@ -135,20 +135,15 @@ pub fn count_native(l: &Laurel, b: &Build, just_ran: bool) {
         // 2. the folder written to since the build was made (a warm or a run writes only its own)
         let written = || newest_written(&pipes).filter(|(_, t)| *t >= exe_t).map(|(d, _)| d);
         // 3. the one its last run's log names
-        let logged = || newest_log(l, b).filter(|(_, t)| *t >= exe_t).and_then(|(p, _)| native_named(&read(&p))).map(|n| pipes.join(n)).filter(|d| d.is_dir());
+        // (named in a "missed" line; else, when it loaded pipelines it had and there is one folder, that one)
+        let logged = || {
+            let text = newest_log(l, b).filter(|(_, t)| *t >= exe_t).map(|(p, _)| read(&p))?;
+            let folders = native_folders(&pipes);
+            native_named(&text).map(|n| pipes.join(n)).filter(|d| d.is_dir()).or_else(|| (text.contains("native pipelines restored") && folders.len() == 1).then(|| folders[0].clone()))
+        };
         let active = recorded.or_else(written).or_else(logged);
         match active {
-            Some(d) => {
-                let n = count_pso(&d);
-                let name = d.file_name().unwrap().to_string_lossy().to_string();
-                // which folder this build (its source and patches) uses: kept with a kept build
-                let mut by = meta(l, b)["native_for"].as_object().cloned().unwrap_or_default();
-                if let Some(key) = runtime::build_key(l, b) {
-                    by.insert(key, json!(name));
-                }
-                by.retain(|k, _| runtime::kept(l, b, k) || runtime::build_key(l, b).as_deref() == Some(k));
-                set_meta(l, b, &[("pipelines_on_disk", json!(n)), ("native_dir", json!(name)), ("native_for", Value::Object(by)), ("pipelines_new_build", json!(false)), counted_at()]);
-            }
+            Some(d) => record_native(l, b, &d),
             // built since the last run or warm: which folder it uses is known at its next start
             None if std::fs::read_dir(l.cache(b).join("pipelines")).is_ok_and(|mut r| r.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with("native-")))) => {
                 set_meta(l, b, &[("pipelines_on_disk", json!(0)), ("native_dir", Value::Null), ("pipelines_new_build", json!(true)), counted_at()]);
@@ -179,6 +174,25 @@ pub fn count_native(l: &Laurel, b: &Build, just_ran: bool) {
         n += std::fs::read_dir(sub.path()).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".pso")).count() as u64;
     }
     set_meta(l, b, &[("pipelines_on_disk", json!(n)), ("native_dir", json!(d.file_name().unwrap().to_string_lossy()))]);
+}
+
+/// The native-* folders in a pipelines folder.
+fn native_folders(pipes: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(pipes).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| d.is_dir() && d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("native-"))).collect()
+}
+
+/// The folder the build uses now, counted, and recorded for it (its source and patches: kept with a
+/// kept build, so one put back has it at once).
+fn record_native(l: &Laurel, b: &Build, d: &Path) {
+    let n = count_pso(d);
+    let name = d.file_name().unwrap().to_string_lossy().to_string();
+    let key = runtime::build_key(l, b);
+    let mut by = meta(l, b)["native_for"].as_object().cloned().unwrap_or_default();
+    if let Some(k) = &key {
+        by.insert(k.clone(), json!(name));
+    }
+    by.retain(|k, _| runtime::kept(l, b, k) || key.as_deref() == Some(k));
+    set_meta(l, b, &[("pipelines_on_disk", json!(n)), ("native_dir", json!(name)), ("native_for", Value::Object(by)), ("pipelines_new_build", json!(false)), ("pipelines_counted_at", json!(util::now()))]);
 }
 
 /// Native pipeline folders a build no longer uses: all but the one it uses now and those of builds
@@ -247,14 +261,21 @@ pub fn native_named(log: &str) -> Option<String> {
 }
 
 pub fn note_warm_line(l: &Laurel, b: &Build, line: &str) -> bool {
-    // a warm's first line: "83548 pipelines known, 0 made before …"
+    // a warm's first line: "83548 pipelines known, 0 made before (84a89d9d99fa0e16) …"
     if let Some(c) = regex::Regex::new(r"^\s*(\d+) pipelines known, (\d+) made before").unwrap().captures(line) {
         set_meta(l, b, &[("pipelines_known", json!(c[1].parse::<u64>().unwrap_or(0)))]);
+    }
+    // its fingerprint names the build's folder exactly: recorded for this build (a new build whose
+    // translator did not change uses the folder it had)
+    if let Some(fp) = regex::Regex::new(r"made before \(([0-9a-f]{16})\)").unwrap().captures(line).map(|c| c[1].to_string()) {
+        if let Some(d) = native_folders(&l.cache(b).join("pipelines")).into_iter().find(|d| d.to_string_lossy().ends_with(&format!("-{fp}"))) {
+            record_native(l, b, &d);
+        }
     }
     let re = regex::Regex::new(r"(\d+) of (\d+) native pipelines on disk").unwrap();
     if let Some(c) = re.captures(line) {
         // the folder this warm is writing (the build's own)
-        let nd = newest_written(&l.cache(b).join("pipelines")).or_else(|| native_dir(l, b).map(|d| (d, 0.0))).map(|(d, _)| d.file_name().unwrap().to_string_lossy().to_string());
+        let nd = meta(l, b)["native_dir"].as_str().filter(|n| l.cache(b).join("pipelines").join(n).is_dir()).map(String::from).or_else(|| newest_written(&l.cache(b).join("pipelines")).or_else(|| native_dir(l, b).map(|d| (d, 0.0))).map(|(d, _)| d.file_name().unwrap().to_string_lossy().to_string()));
         set_meta(l, b, &[("pipelines_on_disk", json!(c[1].parse::<u64>().unwrap_or(0))), ("pipelines_known", json!(c[2].parse::<u64>().unwrap_or(0))), ("native_dir", json!(nd)), ("pipelines_new_build", json!(false))]);
         return true;
     }
@@ -759,9 +780,10 @@ pub fn hud_config(level: &str, stats: &Path, logs: &Path, info: &HudInfo) -> Str
     // MangoHud runs exec= through a shell: paths quoted, static text kept to what echo prints as is
     let (st, lg) = (sh_quote(&stats.display().to_string()), sh_quote(&logs.display().to_string()));
     let have = stats.exists();
+    // settings that do not change during a run: plain text (an exec row is run again and again)
     let text = |label: &str, value: &str| {
         let value: String = value.chars().filter(|c| c.is_alphanumeric() || " .,:x×→/()+-~%".contains(*c)).collect();
-        format!("custom_text={label}\nexec=echo {}\n", sh_quote(&value))
+        format!("custom_text={label}: {value}\n")
     };
     let field = |label: &str, what: &str, extra: &str| if have { format!("custom_text={label}\nexec={st} {what} {lg}{extra}\n") } else { String::new() };
     let common = "legacy_layout=false\nposition=top-left\nround_corners=8\ntoggle_hud=Shift_R+F12\nfps_sampling_period=500\n";
@@ -1451,6 +1473,43 @@ mod hud_tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// A warm's fingerprint names the build's folder: a new build whose translator did not change
+    /// is known to use the folder it had (no warning), and a run that loaded pipelines from the one
+    /// folder there is uses that one.
+    #[test]
+    fn folder_from_warm_and_restored_run() {
+        let home = std::env::temp_dir().join(format!("laurel-fp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let mut l = Laurel { home: home.clone(), cfg: Default::default() };
+        let exe = home.join("game.exe");
+        let b = Build { id: "b".into(), kind: "repo".into(), source: home.join("src").display().to_string(), exe: exe.display().to_string(), ..Default::default() };
+        l.cfg.builds.push(b.clone());
+        let pipes = l.cache(&b).join("pipelines");
+        let folder = pipes.join("native-x-84a89d9d99fa0e16");
+        std::fs::create_dir_all(folder.join("00")).unwrap();
+        std::fs::write(folder.join("00/a.pso"), vec![0u8; 100]).unwrap();
+        // a new build: not known yet
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&exe, "new").unwrap();
+        set_meta(&l, &b, &[("pipelines_new_build", json!(true)), ("native_dir", Value::Null)]);
+        note_warm_line(&l, &b, "94197 pipelines known, 94197 made before (84a89d9d99fa0e16), 0 bad, 0 refused by the host; 0 to make, 13 processes");
+        let m = meta(&l, &b);
+        assert_eq!(m["native_dir"].as_str(), Some("native-x-84a89d9d99fa0e16"));
+        assert_eq!(m["pipelines_new_build"].as_bool(), Some(false));
+        assert_eq!(m["pipelines_on_disk"].as_u64(), Some(1));
+        // a run that only loaded what it had, after another new build
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&exe, "newer").unwrap();
+        set_meta(&l, &b, &[("native_dir", Value::Null), ("native_for", json!({}))]);
+        std::fs::create_dir_all(l.logs(&b)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(l.logs(&b).join("run-1.log"), "INFO victory_gpu::pipeline::prepared: native pipelines restored n=64\n").unwrap();
+        count_native(&l, &b, false);
+        assert_eq!(meta(&l, &b)["native_dir"].as_str(), Some("native-x-84a89d9d99fa0e16"));
+        assert_eq!(meta(&l, &b)["pipelines_new_build"].as_bool(), Some(false));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// The folder a warm or run writes to is the build's: the one whose subfolders changed last.
     #[test]
     fn folder_written_last() {
@@ -1486,7 +1545,9 @@ mod hud_tests {
         let (stats, logs) = (Path::new("/bin/sh"), Path::new("/x/logs"));
         for level in ["minimal", "standard", "detailed", "full"] {
             let off = hud_config(level, stats, logs, &info(0));
-            assert!(off.contains("custom_text=FG\nexec=echo off\n"), "{level}");
+            assert!(off.contains("custom_text=FG: off\n"), "{level}");
+            // settings are plain text: only the game's live numbers run a command
+            assert!(!off.contains("exec=echo"), "{level}");
             assert!(off.contains("1707x960") && off.contains("2560x1440"), "{level}");
             assert!(!off.contains("procmem"), "{level}");
             let on = hud_config(level, stats, logs, &info(3));

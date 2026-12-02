@@ -2691,7 +2691,7 @@ fn new_state() -> State {
     for b in l.cfg.builds.clone() {
         // (and again for a build made since: its folder may be a new one)
         let m = backend::meta(&l, &b);
-        if m["pipelines_on_disk"].is_null() || util::mtime(l.exe(&b)) > m["pipelines_counted_at"].as_f64().unwrap_or(0.0) {
+        if m["pipelines_on_disk"].is_null() || m["pipelines_new_build"].as_bool() == Some(true) || util::mtime(l.exe(&b)) > m["pipelines_counted_at"].as_f64().unwrap_or(0.0) {
             backend::count_native(&l, &b, false);
         }
     }
