@@ -597,41 +597,84 @@ fn mangohud_conf(l: &Laurel, b: &Build) -> PathBuf {
     let dir = l.state_dir(b);
     let _ = std::fs::create_dir_all(&dir);
     let conf = dir.join("mangohud.conf");
-    // frame generation (its multiplier, when lsfg-vk can run) and the upscaling chosen
-    let fg = if runtime::fsr_fg_on(b) { 2 } else if b.fg > 1 && lsfg_status(l).0 { b.fg } else { 0 };
-    let fsr = b.values.get("VICTORY_FSR_4K").map(String::as_str);
-    let upscaling = crate::options::FSR.iter().find(|(_, v)| *v == fsr).map(|(label, _)| *label).unwrap_or("Off");
-    let _ = std::fs::write(&conf, hud_config(&b.hud_level, &l.home.join("hud-stats.sh"), &l.logs(b), fg, runtime::fsr_fg_on(b), upscaling));
+    let _ = std::fs::write(&conf, hud_config(&b.hud_level, &l.home.join("hud-stats.sh"), &l.logs(b), &HudInfo::of(l, b)));
     conf
 }
 
-/// MangoHud's config for a level of detail. Of the game's own numbers only draws and dropped draws
-/// are shown (Detailed and Full), as two short rows: longer ones did not fit its columns.
-pub fn hud_config(level: &str, stats: &Path, logs: &Path, fg: u32, fsr: bool, upscaling: &str) -> String {
+/// What the overlay says about a build's settings (it cannot read them from the game).
+pub struct HudInfo {
+    /// frame generation's multiplier (0: off), and whether it is the game's own FSR one
+    pub fg: u32,
+    pub fsr_fg: bool,
+    pub upscaling: String,
+    /// the size the game renders at, and the one it upscales to
+    pub render: String,
+    pub output: String,
+    pub cap: String,
+    pub build: String,
+    pub console: String,
+    pub rt: bool,
+}
+
+impl HudInfo {
+    pub fn of(l: &Laurel, b: &Build) -> HudInfo {
+        let v = |k: &str| b.values.get(k).map(String::as_str).filter(|x| !x.is_empty());
+        let fsr = v("VICTORY_FSR_4K");
+        let upscaling = crate::options::FSR.iter().find(|(_, x)| *x == fsr).map(|(label, _)| label.to_string()).unwrap_or_else(|| "the game's".into());
+        // the output: Resolution (VICTORY_OUTPUT), else 4K, the game's (and FSR's) default
+        let (ow, oh) = v("VICTORY_OUTPUT").and_then(|o| o.split_once('x')).and_then(|(w, h)| Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?))).unwrap_or((3840.0, 2160.0));
+        // rendered at: FSR 4's preset scale, else the game's own upscaler at its render scale (2/3)
+        let scale = match fsr {
+            Some("quality") => 1.0 / 1.5,
+            Some("balanced") => 1.0 / 1.7,
+            Some("performance") => 0.5,
+            _ => v("VICTORY_RENDER_SCALE").and_then(|x| x.parse::<f64>().ok()).unwrap_or(2.0 / 3.0),
+        };
+        let cap_v = v("VICTORY_FRAME_INTERVAL_MS");
+        let cap = crate::options::def("VICTORY_FRAME_INTERVAL_MS")
+            .and_then(|d| if let crate::options::Kind::Choice(list) = d.kind { list.iter().find(|(_, x)| *x == cap_v).map(|(label, _)| label.to_string()) } else { None })
+            .unwrap_or_else(|| cap_v.map(|ms| format!("{ms} ms")).unwrap_or_default());
+        HudInfo {
+            fg: if runtime::fsr_fg_on(b) { 2 } else if b.fg > 1 && lsfg_status(l).0 { b.fg } else { 0 },
+            fsr_fg: runtime::fsr_fg_on(b),
+            upscaling,
+            render: format!("{}x{}", (ow * scale).round(), (oh * scale).round()),
+            output: format!("{ow}x{oh}"),
+            cap,
+            build: b.name.clone(),
+            console: if b.console == "series-s" { "Series S".into() } else { "Series X".into() },
+            rt: v("VICTORY_BVH_BUILDER") != Some("0"),
+        }
+    }
+}
+
+/// MangoHud's config for a level of detail. Each row is short (its columns are narrow); the game's
+/// own numbers come from its log through hud-stats.sh, the settings from Laurel.
+pub fn hud_config(level: &str, stats: &Path, logs: &Path, info: &HudInfo) -> String {
+    // MangoHud runs exec= through a shell: paths quoted, static text kept to what echo prints as is
+    let (st, lg) = (sh_quote(&stats.display().to_string()), sh_quote(&logs.display().to_string()));
+    let have = stats.exists();
+    let text = |label: &str, value: &str| {
+        let value: String = value.chars().filter(|c| c.is_alphanumeric() || " .,:x×→/()+-~%".contains(*c)).collect();
+        format!("custom_text={label}\nexec=echo {}\n", sh_quote(&value))
+    };
+    let field = |label: &str, what: &str, extra: &str| if have { format!("custom_text={label}\nexec={st} {what} {lg}{extra}\n") } else { String::new() };
     let common = "legacy_layout=false\nposition=top-left\nround_corners=8\ntoggle_hud=Shift_R+F12\nfps_sampling_period=500\n";
-    let standard = "fps\nframetime\nframe_timing\ngpu_stats\ncpu_stats\nvram\nram\n";
-    let detailed = "gpu_temp\ngpu_core_clock\ngpu_power\ncpu_temp\ncpu_mhz\nswap\nprocmem\n";
-    let full = "gpu_mem_clock\ngpu_fan\ncore_load\nio_read\nio_write\nwine\nvulkan_driver\nresolution\nshow_fps_limit\nframe_count\n";
-    // MangoHud runs exec= through a shell: paths quoted (a Laurel folder with a space in it)
-    let (stats_q, logs_q) = (sh_quote(&stats.display().to_string()), sh_quote(&logs.display().to_string()));
-    let game = if stats.exists() {
-        format!("custom_text=Draws\nexec={stats_q} drawn {logs_q}\ncustom_text=Dropped\nexec={stats_q} dropped {logs_q}\n")
+    // the picture: rendered, upscaled to, how; frame generation (its frames); the cap
+    let fg = if info.fg > 1 && have {
+        format!("custom_text={}\nexec={st} fg {lg} {}\n", if info.fsr_fg { "FG (FSR)" } else { "FG" }, info.fg)
     } else {
-        String::new()
+        text("FG", "off")
     };
-    // on every level: frame generation's output and multiplier ("off" without it), the upscaling
-    let fg_row = if fg > 1 && stats.exists() {
-        format!("custom_text={}\nexec={stats_q} fg {logs_q} {fg}\n", if fsr { "FG (FSR)" } else { "FG" })
-    } else {
-        "custom_text=FG\nexec=echo off\n".to_string()
-    };
-    let up_row = format!("custom_text=Upscaling\nexec=echo {}\n", upscaling.replace(['\'', '"', ';', '`', '$'], ""));
-    let extra = format!("{fg_row}{up_row}");
+    let picture = format!("{}{}{}{fg}{}", text("Render", &info.render), text("Output", &info.output), text("Upscaling", &info.upscaling), text("Cap", &info.cap));
+    let standard = format!("fps\nframetime\nframe_timing\ngpu_stats\ngpu_temp\ncpu_stats\ncpu_temp\nvram\nram\n{}", field("Game mem", "mem", ""));
+    let detailed = format!("gpu_core_clock\ngpu_mem_clock\ngpu_power\ncpu_mhz\nswap\n{}{}{}{}", field("Game CPU", "cpu", ""), field("GPU wait", "gpu", ""), field("Draws", "drawn", ""), field("Dropped", "dropped", ""));
+    let full = format!("gpu_fan\ncore_load\nio_read\nio_write\nwine\nvulkan_driver\nframe_count\n{}{}{}", text("Build", &info.build), text("Console", &info.console), text("Ray tracing", if info.rt { "on" } else { "off" }));
     match level {
-        "minimal" => format!("{common}font_size=18\nbackground_alpha=0.3\nhorizontal\nhud_compact\nfps\nframetime\n{extra}"),
-        "detailed" => format!("{common}font_size=20\nbackground_alpha=0.5\n{standard}{detailed}{extra}{game}"),
-        "full" => format!("{common}font_size=20\nbackground_alpha=0.5\n{standard}{detailed}{full}{extra}{game}"),
-        _ => format!("{common}font_size=20\nbackground_alpha=0.4\n{standard}{extra}"),
+        "minimal" => format!("{common}font_size=18\nbackground_alpha=0.3\nhorizontal\nhud_compact\nfps\nframetime\n{}{fg}", text("Res", &format!("{} → {}", info.render, info.output))),
+        "detailed" => format!("{common}font_size=20\nbackground_alpha=0.5\n{standard}{picture}{detailed}"),
+        "full" => format!("{common}font_size=20\nbackground_alpha=0.5\n{standard}{picture}{detailed}{full}"),
+        _ => format!("{common}font_size=20\nbackground_alpha=0.4\n{standard}{picture}"),
     }
 }
 
@@ -1272,19 +1315,24 @@ mod gamescope_tests {
 mod hud_tests {
     use super::*;
 
-    /// Every level shows frame generation ("off" without it) and the upscaling; the game's draws
-    /// only on Detailed and Full.
+    fn info(fg: u32) -> HudInfo {
+        HudInfo { fg, fsr_fg: false, upscaling: "FSR 4 Quality".into(), render: "1707x960".into(), output: "2560x1440".into(), cap: "30 fps".into(), build: "xmem".into(), console: "Series X".into(), rt: true }
+    }
+
+    /// Every level shows the picture (render and output size, upscaling, frame generation); the
+    /// game's own numbers and procmem's wrong one are where they belong.
     #[test]
     fn hud_levels() {
         let (stats, logs) = (Path::new("/bin/sh"), Path::new("/x/logs"));
         for level in ["minimal", "standard", "detailed", "full"] {
-            let off = hud_config(level, stats, logs, 0, false, "Off");
+            let off = hud_config(level, stats, logs, &info(0));
             assert!(off.contains("custom_text=FG\nexec=echo off\n"), "{level}");
-            assert!(off.contains("custom_text=Upscaling\nexec=echo Off\n"), "{level}");
-            let on = hud_config(level, stats, logs, 3, false, "FSR 4 Quality");
+            assert!(off.contains("1707x960") && off.contains("2560x1440"), "{level}");
+            assert!(!off.contains("procmem"), "{level}");
+            let on = hud_config(level, stats, logs, &info(3));
             assert!(on.contains("exec=/bin/sh fg /x/logs 3\n"), "{level}");
-            assert!(on.contains("exec=echo FSR 4 Quality\n"), "{level}");
             assert_eq!(on.contains("custom_text=Draws"), level == "detailed" || level == "full", "{level}");
+            assert_eq!(on.contains("Game mem"), level != "minimal", "{level}");
         }
     }
 }

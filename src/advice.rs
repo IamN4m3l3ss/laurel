@@ -148,24 +148,28 @@ pub fn setup_tools(root: &std::path::Path) -> Vec<String> {
 pub fn mingw_headers_ok() -> Option<bool> {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
+    // (checked at, result); checked in the background (a compile): None until it is known
     static LAST: Mutex<Option<(Instant, Option<bool>)>> = Mutex::new(None);
-    if let Some((at, v)) = *LAST.lock().unwrap() {
-        // (a compile: not every minute while a game runs)
-        if at.elapsed() < Duration::from_secs(600) {
-            return v;
-        }
+    static CHECKING: Mutex<bool> = Mutex::new(false);
+    let last = *LAST.lock().unwrap();
+    let fresh = last.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(600));
+    if !fresh && !*CHECKING.lock().unwrap() {
+        *CHECKING.lock().unwrap() = true;
+        std::thread::spawn(|| {
+            let v = has("x86_64-w64-mingw32-gcc").then(|| {
+                let test = "#include <windows.h>\n#include <pathcch.h>\nint x = PATHCCH_NONE;\n";
+                std::process::Command::new("bash")
+                    .args(["-c", r#"printf "$1" | x86_64-w64-mingw32-gcc -x c -c - -o /dev/null"#, "laurel", test])
+                    .env("PATH", path())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            });
+            *LAST.lock().unwrap() = Some((Instant::now(), v));
+            *CHECKING.lock().unwrap() = false;
+        });
     }
-    let v = has("x86_64-w64-mingw32-gcc").then(|| {
-        let test = "#include <windows.h>\n#include <pathcch.h>\nint x = PATHCCH_NONE;\n";
-        std::process::Command::new("bash")
-            .args(["-c", r#"printf "$1" | x86_64-w64-mingw32-gcc -x c -c - -o /dev/null"#, "laurel", test])
-            .env("PATH", path())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    });
-    *LAST.lock().unwrap() = Some((Instant::now(), v));
-    v
+    last.and_then(|(_, v)| v)
 }
 
 /// One line that installs them all: the distribution's packages, then cargo-xwin (cargo's own).
@@ -302,7 +306,16 @@ mod tests {
         assert_eq!(explain(&lines("something else went wrong")), None);
         let old = explain(&lines("../libs/vkd3d-common/platform.c:302:76: error: ‘PATHCCH_NONE’ undeclared (first use in this function)")).unwrap();
         assert!(old.starts_with("Your MinGW-w64 headers are older than 12"), "{old}");
-        assert_eq!(mingw_headers_ok().is_some(), has("x86_64-w64-mingw32-gcc"));
+        // checked in the background: known after a moment
+        let mut known = mingw_headers_ok();
+        for _ in 0..100 {
+            if known.is_some() || !has("x86_64-w64-mingw32-gcc") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            known = mingw_headers_ok();
+        }
+        assert_eq!(known.is_some(), has("x86_64-w64-mingw32-gcc"));
         assert!(explain(&lines("gamescope: unrecognized option '--foo'")).unwrap().contains("too old for --foo"));
         let first = explain(&lines("install first: clang-cl flex bison")).unwrap();
         assert!(first.contains("clang-cl, flex, bison"), "{first}");

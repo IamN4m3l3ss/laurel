@@ -40,6 +40,7 @@ enum Async {
     PrefixRemoved(String, Result<(), String>),
     Notice(String),
     Sources(Vec<saves::SaveSet>),
+    Sizes(Vec<(PathBuf, u64)>),
     MoveTo(PathBuf),
     ZroxFile(PathBuf),
 }
@@ -91,6 +92,8 @@ struct State {
     /// The prefix manager's rows (path by row) and sizes (counted once per opening of Runtime).
     prefix_rows: Vec<PathBuf>,
     prefix_sizes: HashMap<PathBuf, u64>,
+    /// prefix sizes being counted
+    sizing: bool,
     /// The command that installs what is missing (the banner's Copy).
     deps_cmd: String,
     /// The selected build's branches, as offered.
@@ -689,7 +692,16 @@ fn runtime_groups(st: &mut State) -> Vec<Group> {
     let mut rows = vec![];
     st.prefix_rows.clear();
     for (_, path) in &list {
-        let size = *st.prefix_sizes.entry(path.clone()).or_insert_with(|| util::dir_size(path));
+        // sizes are counted in the background (a prefix holds tens of thousands of files)
+        let size = st.prefix_sizes.get(path).copied();
+        if size.is_none() && !st.sizing {
+            st.sizing = true;
+            let (q, paths) = (st.asyncs.clone(), list.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>());
+            std::thread::spawn(move || {
+                let sizes = paths.into_iter().map(|p| { let n = util::dir_size(&p); (p, n) }).collect();
+                q.lock().unwrap().push_back(Async::Sizes(sizes));
+            });
+        }
         let wine = st.l.cfg.prefix_wine.get(&path.display().to_string()).cloned();
         let users = runtime::used_by(&st.l, path);
         let laurels = path.starts_with(runtime::prefixes_dir(&st.l));
@@ -705,7 +717,7 @@ fn runtime_groups(st: &mut State) -> Vec<Group> {
         };
         let i = st.prefix_rows.len();
         st.prefix_rows.push(path.clone());
-        let mut note = vec![if users.is_empty() { "used by no build".to_string() } else { format!("used by {}", users.join(", ")) }, util::human(size)];
+        let mut note = vec![if users.is_empty() { "used by no build".to_string() } else { format!("used by {}", users.join(", ")) }, size.map(util::human).unwrap_or_else(|| "size…".into())];
         if let Some(w) = &wine {
             note.push(w.clone());
         }
@@ -1284,6 +1296,8 @@ echo "at $(git log -1 --format='%h %s')""#,
 }
 
 fn finish_job(st: &mut State, ok: bool, message: String) {
+    // any job may have changed a repo: patch states are asked again
+    runtime::forget_patch_states();
     let job = st.job.take().unwrap();
     let (mode, id) = (job.mode.clone(), job.build.clone());
     let b = st.l.cfg.builds.iter().find(|b| b.id == id).cloned();
@@ -1698,6 +1712,10 @@ fn tick(app: &App, st: &mut State) {
                 backend::reap(&st.l);
                 st.enqueue("move", &p.display().to_string());
                 start_next(st);
+            }
+            Async::Sizes(sizes) => {
+                st.prefix_sizes.extend(sizes);
+                st.sizing = false;
             }
             Async::Sources(found) => {
                 st.sources = found;
@@ -2600,9 +2618,12 @@ fn new_state() -> State {
             l.save();
         }
     }
-    // pipelines made ahead, counted again in each build's own folder (counting is quick)
+    // pipelines made ahead: counted at start only for a build without a count yet (it is counted
+    // again after a warm and after a game; on NTFS counting 94k files took seconds)
     for b in l.cfg.builds.clone() {
-        backend::count_native(&l, &b, false);
+        if backend::meta(&l, &b)["pipelines_on_disk"].is_null() {
+            backend::count_native(&l, &b, false);
+        }
     }
     State {
         l,
@@ -2642,6 +2663,7 @@ fn new_state() -> State {
         patch_target: String::new(),
         prefix_rows: vec![],
         prefix_sizes: HashMap::new(),
+        sizing: false,
         deps_cmd: String::new(),
         branch_list: vec![],
         laurel_lines: VecDeque::new(),

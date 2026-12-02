@@ -813,6 +813,14 @@ fn git_apply(repo: &Path, args: &[&str], patch: &Path) -> bool {
     Command::new("git").arg("-C").arg(repo).arg("apply").args(args).arg(patch).output().is_ok_and(|o| o.status.success())
 }
 
+/// Patch states found, by patch file and its time: asking git again on every look at Settings →
+/// Runtime took seconds on an NTFS drive. Forgotten when a job ends (any can change a repo).
+static PATCH_STATES: std::sync::Mutex<Option<std::collections::HashMap<(PathBuf, u64), &'static str>>> = std::sync::Mutex::new(None);
+
+pub fn forget_patch_states() {
+    *PATCH_STATES.lock().unwrap() = None;
+}
+
 pub fn patches(l: &Laurel, target: &str) -> Vec<Patch> {
     let dir = patch_dir(l, target);
     let repo = patch_repo(l, target);
@@ -822,6 +830,10 @@ pub fn patches(l: &Laurel, target: &str) -> Vec<Patch> {
         .into_iter()
         .map(|name| {
             let p = dir.join(&name);
+            let key = (p.clone(), util::mtime(&p) as u64);
+            if let Some(state) = PATCH_STATES.lock().unwrap().as_ref().and_then(|m| m.get(&key).copied()) {
+                return Patch { on: patch_on(l, target, &name), name, state };
+            }
             let state = match &repo {
                 Some(r) if r.join(".git").exists() => {
                     if git_apply(r, &["--check", "--reverse"], &p) {
@@ -834,6 +846,7 @@ pub fn patches(l: &Laurel, target: &str) -> Vec<Patch> {
                 }
                 _ => "no git",
             };
+            PATCH_STATES.lock().unwrap().get_or_insert_with(Default::default).insert(key, state);
             Patch { on: patch_on(l, target, &name), name, state }
         })
         .collect()
@@ -862,6 +875,8 @@ pub fn enabled_patches(l: &Laurel, target: &str) -> Vec<String> {
 /// A job that brings a repo in line with its patches: each one on and not applied is applied, each one
 /// off and applied is taken back. Nothing else in the repo is touched (no reset), so work in it stays.
 pub fn patches_command(l: &Laurel, target: &str) -> Option<Cmd> {
+    // what is applied now, asked afresh (the job acts on it)
+    forget_patch_states();
     let repo = patch_repo(l, target)?;
     let mut args = vec![];
     for p in patches(l, target) {
@@ -1605,6 +1620,8 @@ mod tests {
         let run = |l: &Laurel| {
             let c = patches_command(l, "xmem").unwrap();
             assert!(Command::new(&c.argv[0]).args(&c.argv[1..]).current_dir(&c.cwd).status().unwrap().success());
+            // as a job's end does
+            forget_patch_states();
         };
         assert_eq!(patches(&l, "xmem")[0].state, "not applied");
         run(&l);

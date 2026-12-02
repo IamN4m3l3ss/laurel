@@ -134,6 +134,11 @@ pub fn git_file_modes(l: &Laurel) {
         .collect();
     repos.extend(deps);
     for r in repos.into_iter().filter(|r| r.join(".git").exists()) {
+        // set once already (read from its config, no git started: on NTFS each git call is slow,
+        // and this ran over every submodule at every start)
+        if read(r.join(".git/config")).lines().any(|l| l.trim().replace([' ', '\t'], "").to_lowercase() == "filemode=false") {
+            continue;
+        }
         // findmnt names the filesystem (stat says only "fuse" for ntfs-3g's fuseblk)
         let fs = std::process::Command::new("findmnt").args(["-no", "FSTYPE", "--target"]).arg(&r).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
         if ["fuseblk", "ntfs", "ntfs3", "exfat", "vfat", "msdos"].contains(&fs.as_str()) {
