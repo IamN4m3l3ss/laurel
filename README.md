@@ -33,7 +33,7 @@ Build, run and switch between game builds on Linux, on AMD or NVIDIA.
 - **Live theming:** follows your Qt colour scheme through qtengine, so matugen and caelestia
   wallpaper colours apply, and changes with your wallpaper.
 - **Extras:** gamescope, MangoHud (minimal to full detail, with frame generation and upscaling
-  shown), FSR 4 upscaling, and frame generation: the build's own FSR frame generation where its code
+  shown), FSR 4 upscaling (FSR 3.1 on GPUs without FSR 4: RDNA 2 and 3, other vendors), and frame generation: the build's own FSR frame generation where its code
   has it, else lsfg-vk.
 - **Logs:** the game's, the jobs' and Laurel's own, each with a Copy button for reports.
 - **Clean up:** finds old logs, crash dumps and leftovers, with their sizes.

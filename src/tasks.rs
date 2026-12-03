@@ -41,7 +41,7 @@ pub fn title(mode: &str) -> &'static str {
         "build" => "Building",
         "shaders" => "Preparing shaders",
         "warm" => "Making pipelines ahead",
-        "fsr4" => "Setting up FSR 4",
+        "fsr4" => if crate::backend::gpu_fsr() == 3 { "Setting up FSR 3" } else { "Setting up FSR 4" },
         "lsfg" => "Checking lsfg-vk",
         _ => "Working",
     }

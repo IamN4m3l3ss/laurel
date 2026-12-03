@@ -269,11 +269,11 @@ fn opt_row(st: &mut State, d: &options::Def, b: &Build, cat: &Catalog) -> Option
     }
     if d.id == "VICTORY_FSR_4K" && !backend::fsr4_ready(l) {
         o.kind = 3;
-        o.action = ss("Set up FSR 4");
+        o.action = ss(if backend::gpu_fsr() == 3 { "Set up FSR 3" } else { "Set up FSR 4" });
         // it goes into the runtime's prefix: the runtime first
         let ready = backend::built_at(&runtime::root(l, b));
         o.enabled = ready;
-        o.note = ss(if ready { "downloads AMD's FSR 4 files" } else { "after Set up (Status)" });
+        o.note = ss(if ready { "downloads AMD's FSR files" } else { "after Set up (Status)" });
         return Some(o);
     }
     if d.id == "fg" {
@@ -308,7 +308,7 @@ fn opt_row(st: &mut State, d: &options::Def, b: &Build, cat: &Catalog) -> Option
         Kind::Choice(list) => {
             o.kind = 1;
             let cur = options::current(b, d.target);
-            let mut labels: Vec<SharedString> = list.iter().map(|(t, _)| ss(t)).collect();
+            let mut labels: Vec<SharedString> = list.iter().map(|(t, _)| if d.id == "VICTORY_FSR_4K" { ss(options::fsr_label(t)) } else { ss(t) }).collect();
             let idx = list.iter().position(|(_, v)| v.map(String::from) == cur);
             o.index = match idx {
                 Some(i) => i as i32,
@@ -325,6 +325,10 @@ fn opt_row(st: &mut State, d: &options::Def, b: &Build, cat: &Catalog) -> Option
         o.enabled = b.console != "series-s";
         if !o.enabled {
             o.note = ss("Series X only");
+        } else if backend::gpu_fsr() == 3 && !backend::fsr3_ready(l, b) {
+            o.note = ss("FSR 3 needs Laurel's fsr3 patch in this build (Builds → Patches)");
+        } else if backend::gpu_fsr() == 3 {
+            o.note = ss("your GPU has no FSR 4: AMD's FSR 3.1");
         }
     }
     if d.id == "VICTORY_PIPELINE_BOOK" {
@@ -2724,6 +2728,7 @@ fn new_state() -> State {
     l.discover();
     firstrun::git_file_modes(&l);
     firstrun::ship_to_forks(&l);
+    firstrun::fsr3_by_gpu(&mut l, backend::gpu_fsr());
     l.save();
     // the prefix in use was made with the Wine set now (as good a guess as there is, once)
     if runtime::prefix(&l).join("system.reg").exists() {

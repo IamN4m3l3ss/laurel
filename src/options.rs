@@ -33,6 +33,11 @@ pub struct Def {
 
 pub const MAIN: &str = "main";
 const SIZES: &[(&str, Option<&str>)] = &[("1280x720", Some("1280x720")), ("1664x936", Some("1664x936")), ("1920x1080", Some("1920x1080")), ("2560x1440", Some("2560x1440")), ("3840x2160", Some("3840x2160"))];
+/// An Upscaling label as this GPU has it: FSR 3 where FSR 4 doesn't run (see backend::gpu_fsr).
+pub fn fsr_label(label: &str) -> String {
+    if crate::backend::gpu_fsr() == 3 { label.replace("FSR 4", "FSR 3") } else { label.to_string() }
+}
+
 pub const FSR: &[(&str, Option<&str>)] = &[("Off", None), ("FSR 4 Quality", Some("quality")), ("FSR 4 Balanced", Some("balanced")), ("FSR 4 Performance", Some("performance"))];
 pub const FG: &[(&str, Option<&str>)] = &[("Off", Some("1")), ("2×", Some("2")), ("3×", Some("3")), ("4×", Some("4"))];
 

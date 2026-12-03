@@ -8,7 +8,29 @@ const PATCHES: &[(&str, &str)] = &[
     ("start-warm.patch", include_str!("../assets/patches/xmem/start-warm.patch")),
     ("warm-all.patch", include_str!("../assets/patches/xmem/warm-all.patch")),
     ("mingw11.patch", include_str!("../assets/patches/xmem/mingw11.patch")),
+    ("fsr3.patch", include_str!("../assets/patches/xmem/fsr3.patch")),
 ];
+
+/// The fsr3 patch on where the GPU has no FSR 4 (RDNA 2 and 3, other vendors), off on RDNA 4 where
+/// FSR 4 is used. Set for each runtime and fork that has it, again only when the GPU found changes:
+/// a switch made by hand in Builds → Patches stays.
+pub fn fsr3_by_gpu(l: &mut Laurel, gpu: u8) {
+    let mut targets = vec!["xmem".to_string()];
+    targets.extend(l.cfg.builds.iter().filter(|b| b.kind == "repo").map(|b| b.id.clone()));
+    for t in targets {
+        let dir = l.home.join("patches").join(&t);
+        let mark = dir.join(".fsr3-gpu");
+        if !dir.join("fsr3.patch").exists() || read(&mark).trim() == gpu.to_string() {
+            continue;
+        }
+        let key = format!("{t}/fsr3.patch");
+        l.cfg.patches_off.retain(|x| x != &key);
+        if gpu == 4 {
+            l.cfg.patches_off.push(key);
+        }
+        let _ = std::fs::write(&mark, gpu.to_string());
+    }
+}
 const HUD: &str = include_str!("../assets/hud-stats.sh");
 
 pub fn ensure(l: &mut Laurel) {
@@ -152,6 +174,29 @@ pub fn git_file_modes(l: &Laurel) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// fsr3 is switched by the GPU found, once per GPU: a hand switch stays until the GPU changes.
+    #[test]
+    fn fsr3_patch_follows_the_gpu() {
+        let home = std::env::temp_dir().join(format!("laurel-fsr3-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("patches/xmem")).unwrap();
+        std::fs::write(home.join("patches/xmem/fsr3.patch"), "x").unwrap();
+        let mut l = Laurel { home: home.clone(), cfg: Default::default() };
+        let off = |l: &Laurel| l.cfg.patches_off.contains(&"xmem/fsr3.patch".to_string());
+        fsr3_by_gpu(&mut l, 4);
+        assert!(off(&l));
+        // turned on by hand: stays on with the same GPU
+        l.cfg.patches_off.clear();
+        fsr3_by_gpu(&mut l, 4);
+        assert!(!off(&l));
+        // an RDNA 3 card now: on; RDNA 4 again: off
+        l.cfg.patches_off.push("xmem/fsr3.patch".into());
+        fsr3_by_gpu(&mut l, 3);
+        assert!(!off(&l));
+        fsr3_by_gpu(&mut l, 4);
+        assert!(off(&l));
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     /// A repo (and a runtime source under deps/) on an NTFS drive (LAUREL_NTFS_TEST=a folder on
     /// one): git told to leave permissions out.
