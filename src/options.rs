@@ -38,7 +38,15 @@ pub fn fsr_label(label: &str) -> String {
     if crate::backend::gpu_fsr() == 3 { label.replace("FSR 4", "FSR 3") } else { label.to_string() }
 }
 
-pub const FSR: &[(&str, Option<&str>)] = &[("Off", None), ("FSR 4 Quality", Some("quality")), ("FSR 4 Balanced", Some("balanced")), ("FSR 4 Performance", Some("performance"))];
+pub const FSR: &[(&str, Option<&str>)] = &[
+    ("Off", None),
+    ("FSR 4 Quality", Some("quality")),
+    ("FSR 4 Balanced", Some("balanced")),
+    ("FSR 4 Performance", Some("performance")),
+    ("FSR 3 Quality", Some("3:quality")),
+    ("FSR 3 Balanced", Some("3:balanced")),
+    ("FSR 3 Performance", Some("3:performance")),
+];
 pub const FG: &[(&str, Option<&str>)] = &[("Off", Some("1")), ("2×", Some("2")), ("3×", Some("3")), ("4×", Some("4"))];
 
 pub const DEFS: &[Def] = &[

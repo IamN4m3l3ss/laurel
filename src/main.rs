@@ -306,9 +306,22 @@ fn opt_row(st: &mut State, d: &options::Def, b: &Build, cat: &Catalog) -> Option
             o.on = options::is_on(b, d);
         }
         Kind::Choice(list) => {
+            let fsr_list;
+            let list: &[(&str, Option<&str>)] = if d.id == "VICTORY_FSR_4K" {
+                fsr_list = backend::fsr_choices(l, b);
+                &fsr_list
+            } else {
+                list
+            };
             o.kind = 1;
             let cur = options::current(b, d.target);
             let mut labels: Vec<SharedString> = list.iter().map(|(t, _)| if d.id == "VICTORY_FSR_4K" { ss(options::fsr_label(t)) } else { ss(t) }).collect();
+            let cur = if d.id == "VICTORY_FSR_4K" && backend::gpu_fsr() == 3 && cur.as_deref().is_some_and(|c| !c.starts_with("3:")) {
+                // an FSR 4 choice made before, on a GPU without it: runs as FSR 3 (shown so)
+                cur.map(|c| format!("3:{c}"))
+            } else {
+                cur
+            };
             let idx = list.iter().position(|(_, v)| v.map(String::from) == cur);
             o.index = match idx {
                 Some(i) => i as i32,
@@ -329,6 +342,8 @@ fn opt_row(st: &mut State, d: &options::Def, b: &Build, cat: &Catalog) -> Option
             o.note = ss("FSR 3 needs Laurel's fsr3 patch in this build (Builds → Patches)");
         } else if backend::gpu_fsr() == 3 {
             o.note = ss("your GPU has no FSR 4: AMD's FSR 3.1");
+        } else if !backend::fsr3_ready(l, b) && b.kind == "xmem" {
+            o.note = ss("FSR 3.1 too: turn on the fsr3 patch in Builds → Patches");
         }
     }
     if d.id == "VICTORY_PIPELINE_BOOK" {
@@ -1315,6 +1330,12 @@ echo "at $(git log -1 --format='%h %s')""#,
         st.play_after = None;
         return;
     };
+    // a run left over (its scope still up) would make run.sh refuse: "already running"
+    if ["shaders", "warm"].contains(&mode.as_str()) && !st.playing() {
+        for u in backend::stop_stale_scopes(&st.l) {
+            st.note(&format!("stopped {u}, left over from an earlier run"));
+        }
+    }
     let total = st.l.cfg.builds.iter().find(|b| b.id == id).map(|b| backend::meta(&st.l, b)["shader_total"].as_u64().unwrap_or(26000)).unwrap_or(26000);
     st.job_last.clear();
     st.note(&format!("job {mode} {id}: {}", cmd.argv.iter().take(3).cloned().collect::<Vec<_>>().join(" ")));
@@ -1511,6 +1532,11 @@ fn launch(st: &mut State, id: &str) {
     let Some(b) = st.l.cfg.builds.iter().find(|b| b.id == id).cloned() else { return };
     if !st.l.cfg.game_dir.is_empty() {
         backend::set_conf_at(&runtime::root(&st.l, &b), "GAME", Some(&st.l.cfg.game_dir));
+    }
+    if !st.busy() {
+        for u in backend::stop_stale_scopes(&st.l) {
+            st.note(&format!("stopped {u}, left over from an earlier run"));
+        }
     }
     match backend::launch(&st.l, &b) {
         Ok((child, log)) => {
@@ -1869,6 +1895,11 @@ fn tick(app: &App, st: &mut State) {
                 if n > 0 {
                     st.note(&format!("ended {n} Wine session(s) the game left running"));
                 }
+                if !st.busy() {
+                    for u in backend::stop_stale_scopes(&st.l) {
+                        st.note(&format!("stopped {u}: the game's run had ended"));
+                    }
+                }
                 if let Some(b) = st.build() {
                     backend::count_native(&st.l, &b, false);
                     prune_old(st, &b);
@@ -2031,6 +2062,9 @@ fn wire(app: &App, s: &S) {
         if let Some(id) = st.visible.get(i as usize).cloned() {
             st.l.cfg.current = id;
             st.l.save();
+            if let Some(b) = st.build() {
+                recount_if_stale(&st.l, &b);
+            }
             st.log_path = None;
             st.frame = None;
             st.game_lines.clear();
@@ -2229,6 +2263,14 @@ fn wire(app: &App, s: &S) {
         }
         if let Some(d) = options::def(&id) {
             if let Kind::Choice(list) = d.kind {
+                let fsr_list;
+                let list: &[(&str, Option<&str>)] = match st.build() {
+                    Some(b) if d.id == "VICTORY_FSR_4K" => {
+                        fsr_list = backend::fsr_choices(&st.l, &b);
+                        &fsr_list
+                    }
+                    _ => list,
+                };
                 if let Some((_, v)) = list.get(i as usize) {
                     st.edit(|b| options::set(b, d.target, *v));
                 }
@@ -2720,6 +2762,16 @@ fn ask_gpu(app: &App, st: &State, force: bool) {
     }
 }
 
+/// A build's pipelines counted again when the count is missing or older than its exe (a build made
+/// since may use a new folder): at start, and when the build is chosen, so Status asks for Warm
+/// before the first run rather than after it.
+fn recount_if_stale(l: &Laurel, b: &Build) {
+    let m = backend::meta(l, b);
+    if m["pipelines_on_disk"].is_null() || m["pipelines_new_build"].as_bool() == Some(true) || util::mtime(l.exe(b)) > m["pipelines_counted_at"].as_f64().unwrap_or(0.0) {
+        backend::count_native(l, b, false);
+    }
+}
+
 fn new_state() -> State {
     let mut l = Laurel::load();
     let first = l.cfg.builds.is_empty();
@@ -2741,11 +2793,7 @@ fn new_state() -> State {
     // pipelines made ahead: counted at start only for a build without a count yet (it is counted
     // again after a warm and after a game; on NTFS counting 94k files took seconds)
     for b in l.cfg.builds.clone() {
-        // (and again for a build made since: its folder may be a new one)
-        let m = backend::meta(&l, &b);
-        if m["pipelines_on_disk"].is_null() || m["pipelines_new_build"].as_bool() == Some(true) || util::mtime(l.exe(&b)) > m["pipelines_counted_at"].as_f64().unwrap_or(0.0) {
-            backend::count_native(&l, &b, false);
-        }
+        recount_if_stale(&l, &b);
     }
     State {
         l,

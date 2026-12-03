@@ -423,8 +423,9 @@ pub fn system_wine() -> String {
     Command::new("wine").arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
 }
 
-/// The FSR this computer's GPU runs: 4 on RDNA 4 (gfx12), 3 on anything else found (RDNA 2 and 3,
-/// other vendors), 4 when no GPU could be read (as before). LAUREL_FSR=3 or 4 overrides it.
+/// The newest FSR this computer's GPU runs: 4 on RDNA 3 and 4 (gfx11, gfx12), 3 on anything else
+/// found (RDNA 2, other vendors), 4 when no GPU could be read (as before). LAUREL_FSR=3 or 4
+/// overrides it.
 pub fn gpu_fsr() -> u8 {
     static FSR: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *FSR.get_or_init(|| match std::env::var("LAUREL_FSR").as_deref() {
@@ -434,16 +435,16 @@ pub fn gpu_fsr() -> u8 {
     })
 }
 
-/// Navi 48 and 44: RDNA 4, when the kernel has no KFD to say gfx12.
-const RDNA4_IDS: &[&str] = &["0x7550", "0x7551", "0x7590"];
+/// RDNA 3 and 4 by PCI id (Navi 31, 32, 33, 48, 44), when the kernel has no KFD to say gfx11/12.
+const FSR4_IDS: &[&str] = &["0x744c", "0x7448", "0x745e", "0x747e", "0x7480", "0x7483", "0x7489", "0x7550", "0x7551", "0x7590"];
 
 pub fn fsr_of_gpus(sys: &Path) -> u8 {
     let mut found = false;
-    // KFD: each AMD GPU's gfx target, 120000 and up for gfx12
+    // KFD: each AMD GPU's gfx target, 110000 and up for gfx11 (RDNA 3) and gfx12 (RDNA 4)
     for node in std::fs::read_dir(sys.join("class/kfd/kfd/topology/nodes")).into_iter().flatten().flatten() {
         let props = read(node.path().join("properties"));
         let gfx = props.lines().find_map(|l| l.strip_prefix("gfx_target_version ")).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
-        if gfx >= 120000 {
+        if gfx >= 110000 {
             return 4;
         }
         found |= gfx > 0;
@@ -455,12 +456,23 @@ pub fn fsr_of_gpus(sys: &Path) -> u8 {
         }
         let dev = card.path().join("device");
         let (vendor, id) = (read(dev.join("vendor")).trim().to_string(), read(dev.join("device")).trim().to_string());
-        if vendor == "0x1002" && RDNA4_IDS.contains(&id.as_str()) {
+        if vendor == "0x1002" && FSR4_IDS.contains(&id.as_str()) {
             return 4;
         }
         found |= ["0x1002", "0x10de", "0x8086"].contains(&vendor.as_str());
     }
     if found { 3 } else { 4 }
+}
+
+/// The Upscaling choices for this GPU and build: FSR 4 on RDNA 3 and 4; FSR 3.1 on other GPUs, and
+/// beside FSR 4 where the build has Laurel's fsr3 patch.
+pub fn fsr_choices(l: &Laurel, b: &Build) -> Vec<(&'static str, Option<&'static str>)> {
+    let (fsr4, fsr3) = (gpu_fsr() == 4, gpu_fsr() == 3 || fsr3_ready(l, b));
+    crate::options::FSR.iter().copied().filter(|(_, v)| match v {
+        None => true,
+        Some(v) if v.starts_with("3:") => fsr3,
+        Some(_) => fsr4,
+    }).collect()
 }
 
 /// The build's source has Laurel's fsr3 patch in it (xmem takes FSR 3.1 when asked).
@@ -588,6 +600,13 @@ pub fn lsfg_record(l: &Laurel, ok: bool, message: &str) {
 // ---------------------------------------------------------------------------------- commands
 pub fn vars(b: &Build) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = b.values.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.clone(), v.clone())).collect();
+    // Upscaling "FSR 3 …" is 3:<preset>: xmem's preset, and FSR 3.1 asked for (Laurel's fsr3 patch)
+    if let Some(i) = v.iter().position(|(k, x)| k == "VICTORY_FSR_4K" && x.starts_with("3:")) {
+        v[i].1 = v[i].1[2..].to_string();
+        if !b.values.contains_key("VICTORY_FSR_VERSION") {
+            v.push(("VICTORY_FSR_VERSION".into(), "3".into()));
+        }
+    }
     for kv in b.extra.split_whitespace() {
         if let Some((k, val)) = kv.split_once('=') {
             v.push((k.into(), val.into()));
@@ -617,8 +636,8 @@ fn pairs(l: &Laurel, b: &Build) -> Vec<String> {
     if book_auto(l, b) {
         p.push("VICTORY_PIPELINE_BOOK=1".into());
     }
-    // a GPU without FSR 4: AMD's FSR 3.1 instead (Laurel's fsr3 patch)
-    if gpu_fsr() == 3 && b.values.get("VICTORY_FSR_4K").is_some_and(|v| !v.is_empty() && v != "0") && !b.values.contains_key("VICTORY_FSR_VERSION") {
+    // a GPU without FSR 4: AMD's FSR 3.1 instead (Laurel's fsr3 patch), also for an FSR 4 choice made before
+    if gpu_fsr() == 3 && b.values.get("VICTORY_FSR_4K").is_some_and(|v| !v.is_empty() && v != "0" && !v.starts_with("3:")) && !b.values.contains_key("VICTORY_FSR_VERSION") {
         p.push("VICTORY_FSR_VERSION=3".into());
     }
     // FSR frame generation: AMD's FidelityFX folder with its frame generation (the upscaler too)
@@ -801,7 +820,7 @@ impl HudInfo {
         // the output: Resolution (VICTORY_OUTPUT), else 4K, the game's (and FSR's) default
         let (ow, oh) = v("VICTORY_OUTPUT").and_then(|o| o.split_once('x')).and_then(|(w, h)| Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?))).unwrap_or((3840.0, 2160.0));
         // rendered at: FSR's preset scale, else the game's own upscaler at its render scale (2/3)
-        let scale = match fsr {
+        let scale = match fsr.map(|x| x.trim_start_matches("3:")) {
             Some("quality") => 1.0 / 1.5,
             Some("balanced") => 1.0 / 1.7,
             Some("performance") => 0.5,
@@ -944,6 +963,32 @@ pub fn launch(l: &Laurel, b: &Build) -> std::io::Result<(Child, PathBuf)> {
 /// prefix in their environment (one under Laurel's folder) and a user namespace not Laurel's, and
 /// ended with `wineserver -k` inside that namespace (a wineserver outside it is another one).
 /// Never while a game runs. Returns how many sessions were ended.
+/// xmem's runs (run.sh) go in a systemd scope each (um-shaders-…, um-warm-…, um-play-…), and newer
+/// xmem refuses to start while one is active ("already running"). A scope outlives its run when Wine
+/// processes stay behind; with no game running, one whose processes use a Laurel prefix is left
+/// over: it is stopped. Returns the scopes stopped.
+pub fn stop_stale_scopes(l: &Laurel) -> Vec<String> {
+    if game_running() {
+        return vec![];
+    }
+    let out = Command::new("systemctl").args(["--user", "list-units", "--state=active", "--no-legend", "--plain", "um-*.scope"]).output();
+    let units: Vec<String> = out.map(|o| String::from_utf8_lossy(&o.stdout).lines().filter_map(|x| x.split_whitespace().next().map(String::from)).collect()).unwrap_or_default();
+    let mut stopped = vec![];
+    for u in units.into_iter().filter(|u| regex::Regex::new(r"^um-(shaders|warm|play)-\d+\.scope$").unwrap().is_match(u)) {
+        let cg = Command::new("systemctl").args(["--user", "show", "-p", "ControlGroup", "--value", &u]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        let procs = read(format!("/sys/fs/cgroup{cg}/cgroup.procs"));
+        let ours = !cg.is_empty()
+            && procs.lines().any(|pid| {
+                let env = std::fs::read(format!("/proc/{}/environ", pid.trim())).unwrap_or_default();
+                env.split(|b| *b == 0).find_map(|kv| kv.strip_prefix(b"WINEPREFIX=")).is_some_and(|p| laurel_prefix(l, &String::from_utf8_lossy(p)))
+            });
+        if ours && Command::new("systemctl").args(["--user", "stop", &u]).status().is_ok_and(|s| s.success()) {
+            stopped.push(u);
+        }
+    }
+    stopped
+}
+
 pub fn reap(l: &Laurel) -> usize {
     if game_running() {
         return 0;
@@ -1506,7 +1551,44 @@ mod gamescope_tests {
 mod hud_tests {
     use super::*;
 
-    /// RDNA 4 by KFD's gfx target or by PCI id; RDNA 2/3 or another vendor: FSR 3; nothing read: 4.
+    /// A run's scope left behind (processes in a Laurel prefix, no game) is stopped; another's stays.
+    /// Starts real user scopes: only with LAUREL_SCOPE_TEST=1.
+    #[test]
+    fn stale_scopes_stopped() {
+        if std::env::var("LAUREL_SCOPE_TEST").as_deref() != Ok("1") {
+            return;
+        }
+        let home = std::env::temp_dir().join(format!("laurel-scope-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("prefixes/x")).unwrap();
+        let l = Laurel { home: home.clone(), cfg: Default::default() };
+        let start = |unit: &str, prefix: &Path| {
+            Command::new("systemd-run").args(["--user", "--scope", "--collect", "-q", "--unit", unit, "--", "sleep", "120"]).env("WINEPREFIX", prefix).spawn().unwrap()
+        };
+        let mut ours = start("um-play-990001", &home.join("prefixes/x"));
+        let mut other = start("um-play-990002", Path::new("/tmp/not-laurel"));
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let stopped = stop_stale_scopes(&l);
+        assert_eq!(stopped, vec!["um-play-990001.scope".to_string()]);
+        let _ = Command::new("systemctl").args(["--user", "stop", "um-play-990002.scope"]).status();
+        let _ = (ours.wait(), other.wait());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// An "FSR 3 …" choice runs as xmem's preset with FSR 3.1 asked for; an FSR 4 one as it was.
+    #[test]
+    fn fsr3_choice_vars() {
+        let mut b = Build::default();
+        b.values.insert("VICTORY_FSR_4K".into(), "3:balanced".into());
+        let v = vars(&b);
+        assert!(v.contains(&("VICTORY_FSR_4K".into(), "balanced".into())));
+        assert!(v.contains(&("VICTORY_FSR_VERSION".into(), "3".into())));
+        b.values.insert("VICTORY_FSR_4K".into(), "quality".into());
+        let v = vars(&b);
+        assert!(v.contains(&("VICTORY_FSR_4K".into(), "quality".into())));
+        assert!(!v.iter().any(|(k, _)| k == "VICTORY_FSR_VERSION"));
+    }
+
+    /// RDNA 3/4 by KFD's gfx target or by PCI id: FSR 4; RDNA 2 or another vendor: FSR 3; nothing read: 4.
     #[test]
     fn fsr_by_gpu() {
         let sys = std::env::temp_dir().join(format!("laurel-gpu-{}", std::process::id()));
@@ -1523,9 +1605,10 @@ mod hud_tests {
         };
         assert_eq!(fsr_of_gpus(&sys), 4);
         node("0", "0");
-        node("1", "110000");
+        node("1", "100300");
         assert_eq!(fsr_of_gpus(&sys), 3);
-        node("2", "120001");
+        // RDNA 3 runs FSR 4 too
+        node("2", "110000");
         assert_eq!(fsr_of_gpus(&sys), 4);
         let _ = std::fs::remove_dir_all(&sys);
         card("card0", "0x10de", "0x2684");
