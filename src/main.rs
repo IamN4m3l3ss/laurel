@@ -358,7 +358,8 @@ fn launch_rows(st: &mut State, b: &Build) -> Vec<Opt> {
     rows.push(pad);
     // the mod menu: added once (its zip or exe), then on or off
     let mut menu = if runtime::zrox_exe(&st.l).exists() {
-        let mut t = opt("r:zrox", "Mod menu (Z-ROX)", "F4 or RB + D-pad left in game".into(), 0);
+        let ver = runtime::zrox_version(&st.l).map(|v| format!(" {v}")).unwrap_or_default();
+        let mut t = opt("r:zrox", &format!("Mod menu (Z-ROX{ver})"), "F4 or RB + D-pad left in game · a newer one: Settings → General".into(), 0);
         t.on = st.l.cfg.zrox;
         t
     } else {
@@ -477,9 +478,11 @@ fn global_rows(st: &State) -> Vec<Opt> {
     vec![
         o("g:game", "Game folder", "your dump of the game".into(), 5, false, l.cfg.game_dir.clone(), ""),
         o("g:pickgame", "Choose the game folder", String::new(), 3, false, String::new(), "Choose…"),
-        o("g:autoupdate", "Update Laurel, xmem and repos", format!("checks GitHub at start and every 30 min; updates when idle (Laurel {})", selfupdate::current()), 0, l.cfg.auto_update, String::new(), ""),
+        o("g:autoupdate", "Check for updates", "every 30 min: Laurel updates itself; xmem's and repos' are downloaded, built by Update in Builds".to_string(), 0, l.cfg.auto_update, String::new(), ""),
+        o("g:applyupdates", "Build updates by themselves", "off: a repo that takes PRs fast is not rebuilt at every start; on: xmem and repos are updated and built when idle".into(), 0, l.cfg.apply_updates, String::new(), ""),
         o("g:autobuild", "Build new repos", "as soon as they appear in repos/".into(), 0, l.cfg.auto_build, String::new(), ""),
-        o("g:hudapp", "MangoHud as gamescope's overlay", "off: in the game, where right Shift + F12 hides and shows it; on: gamescope draws it (mangoapp), and hidden it may not come back".into(), 0, l.cfg.hud_mangoapp, String::new(), ""),
+        o("g:hudapp", "MangoHud as gamescope's overlay", "off: in the game (right Shift + F12 works); on: gamescope's mangoapp, may not come back once hidden".into(), 0, l.cfg.hud_mangoapp, String::new(), ""),
+        o("g:zrox", &format!("Mod menu (Z-ROX{})", runtime::zrox_version(l).map(|v| format!(" {v}")).unwrap_or_default()), if runtime::zrox_exe(l).exists() { "a newer one: its zip or Z-ROX.exe (it replaces this one)".into() } else { "not added: its zip or Z-ROX.exe".into() }, 3, false, String::new(), if runtime::zrox_exe(l).exists() { "Update…" } else { "Add…" }),
         o("g:keeppipes", "Keep old pipelines", "off: once a build has run, the pipelines of builds before go (those of builds kept to turn a PR back stay)".into(), 0, l.cfg.keep_old_pipelines, String::new(), ""),
         o("g:prunepipes", "Old pipelines", "of builds before, in every build's cache".into(), 3, false, String::new(), "Remove now"),
         o("g:home", "Laurel folder", l.home.display().to_string(), 3, false, String::new(), "Open"),
@@ -1793,14 +1796,22 @@ fn tick(app: &App, st: &mut State) {
                 st.sources_looking = false;
                 st.sources_at = Some(Instant::now());
             }
-            Async::ZroxFile(p) => match runtime::zrox_add(&st.l, &p) {
+            Async::ZroxFile(p) => {
+                let before = runtime::zrox_version(&st.l).filter(|_| runtime::zrox_exe(&st.l).exists());
+                match runtime::zrox_add(&st.l, &p) {
                 Ok(()) => {
                     st.l.cfg.zrox = true;
                     st.l.save();
-                    st.flash("Z-ROX added: it goes into the game at each start (F4 opens it)", true);
+                    let now = runtime::zrox_version(&st.l).unwrap_or_else(|| "?".into());
+                    st.flash(&match before {
+                        Some(b) if b == now => format!("Z-ROX {now} put in again (the same version)"),
+                        Some(b) => format!("Z-ROX updated: {b} → {now}"),
+                        None => "Z-ROX added: it goes into the game at each start (F4 opens it)".to_string(),
+                    }, true);
                 }
                 Err(e) => st.flash(&format!("Could not add Z-ROX: {e}"), false),
-            },
+                }
+            }
             Async::PrefixRemoved(label, r) => {
                 match r {
                     Ok(()) => st.flash(&format!("Deleted {label}"), true),
@@ -1898,15 +1909,21 @@ fn tick(app: &App, st: &mut State) {
             if ups.contains_key("laurel") && st.restart_ready.is_none() {
                 st.enqueue("selfupdate", "laurel");
             }
-            if ups.contains_key("xmem") && backend::is_git(&st.l) {
-                st.enqueue("update", "xmem");
-            }
-            for b in st.l.cfg.builds.iter().filter(|b| b.kind == "repo" && ups.contains_key(&b.id)) {
-                st.queue.push_back(("pull".into(), b.id.clone()));
-                st.queue.push_back(("build".into(), b.id.clone()));
+            // xmem and repos: downloaded by the check; pulled and built here only when asked for
+            // (else Update in Builds does it)
+            if st.l.cfg.apply_updates {
+                if ups.contains_key("xmem") && backend::is_git(&st.l) {
+                    st.enqueue("update", "xmem");
+                }
+                for b in st.l.cfg.builds.iter().filter(|b| b.kind == "repo" && ups.contains_key(&b.id)) {
+                    st.queue.push_back(("pull".into(), b.id.clone()));
+                    st.queue.push_back(("build".into(), b.id.clone()));
+                }
             }
             if !st.queue.is_empty() {
-                st.updates.lock().unwrap().retain(|k, _| k == "laurel");
+                if st.l.cfg.apply_updates {
+                    st.updates.lock().unwrap().retain(|k, _| k == "laurel");
+                }
                 start_next(st);
                 changed = true;
             }
@@ -2106,6 +2123,7 @@ fn wire(app: &App, s: &S) {
         match id.as_str() {
             "g:autoupdate" => st.l.cfg.auto_update = v,
             "g:keeppipes" => st.l.cfg.keep_old_pipelines = v,
+            "g:applyupdates" => st.l.cfg.apply_updates = v,
             "g:hudapp" => st.l.cfg.hud_mangoapp = v,
             "g:autobuild" => st.l.cfg.auto_build = v,
             _ => {
@@ -2238,6 +2256,7 @@ fn wire(app: &App, s: &S) {
                 start_next(st);
             }
             "g:pickgame" => pick(st, "Your dump of the game", true, Async::GameDir),
+            "g:zrox" => pick(st, "Z-ROX: its zip or Z-ROX.exe", false, Async::ZroxFile),
             "g:prunepipes" => {
                 if st.busy() || st.playing() {
                     st.flash("Wait until nothing runs", false);

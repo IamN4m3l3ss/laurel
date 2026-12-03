@@ -589,6 +589,13 @@ pub fn zrox_exe(l: &Laurel) -> PathBuf {
 
 /// Puts Z-ROX.exe in place from what was picked: the exe itself, or the zip it comes in (its
 /// README and patch come along, for reading).
+/// Z-ROX's version, as its exe says it ("Z-ROX 0.2.7 running").
+pub fn zrox_version(l: &Laurel) -> Option<String> {
+    let bytes = std::fs::read(zrox_exe(l)).ok()?;
+    let re = regex::bytes::Regex::new(r"Z-ROX v?(\d+\.\d+(?:\.\d+)?)").unwrap();
+    re.captures(&bytes).map(|c| String::from_utf8_lossy(&c[1]).to_string())
+}
+
 pub fn zrox_add(l: &Laurel, picked: &Path) -> Result<(), String> {
     let dir = l.home.join("mods/zrox");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -1736,6 +1743,23 @@ mod tests {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert!(!merged.exists() && open.exists(), "{}", String::from_utf8_lossy(&out.stdout));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Z-ROX's version is read from its exe (shown, and said on an update).
+    #[test]
+    fn zrox_version_read() {
+        let home = std::env::temp_dir().join(format!("laurel-zrox-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let l = Laurel { home: home.clone(), cfg: Default::default() };
+        std::fs::create_dir_all(home.join("mods/zrox")).unwrap();
+        std::fs::write(zrox_exe(&l), b"MZ\0\0junk\0Z-ROX 0.2.7 running\0more").unwrap();
+        assert_eq!(zrox_version(&l).as_deref(), Some("0.2.7"));
+        // the user's own copy, when there is one
+        let real = Laurel { home: crate::util::home().join("Laurel"), cfg: Default::default() };
+        if zrox_exe(&real).exists() {
+            assert!(zrox_version(&real).is_some());
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// An exe built elsewhere: run on the default runtime, never built, updated or patched by Laurel.

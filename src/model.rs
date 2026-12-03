@@ -112,6 +112,9 @@ pub struct Config {
     /// With gamescope, MangoHud as gamescope's own overlay (--mangoapp) instead of in the game: its
     /// window, once hidden with Shift_R+F12, did not come back.
     pub hud_mangoapp: bool,
+    /// xmem's and repos' updates applied (pulled and built) by themselves; off: only downloaded,
+    /// applied when Update is pressed (repos that take pull requests fast were rebuilt at every start).
+    pub apply_updates: bool,
     /// Patches turned off, as "<target>/<file>" (target: "xmem" or a build's id).
     pub patches_off: Vec<String>,
     /// The Wine (or Proton) each prefix was made with, by path: a Wine change goes to a prefix of its
@@ -142,6 +145,7 @@ impl Default for Config {
             ps_xinput: false,
             zrox: false,
             shared_prefix: false,
+            apply_updates: false,
             hud_mangoapp: false,
             keep_old_pipelines: false,
             patches_off: vec![],
