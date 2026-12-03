@@ -105,6 +105,9 @@ pub fn auto(l: &Laurel, b: &Build) -> (Kind, &'static str) {
     if b.kind == "xmem" {
         return (default, "xmem's own build");
     }
+    if b.kind == "exe" {
+        return (default, if default == Kind::Xmem { "an exe of your own: on xmem" } else { "an exe of your own: on Proton (your default)" });
+    }
     let src = l.source(b);
     if has_own(&src) {
         // the same patches as xmem: one runtime set up for both, not two
@@ -1733,6 +1736,23 @@ mod tests {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert!(!merged.exists() && open.exists(), "{}", String::from_utf8_lossy(&out.stdout));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An exe built elsewhere: run on the default runtime, never built, updated or patched by Laurel.
+    #[test]
+    fn own_exe_build() {
+        let home = std::env::temp_dir().join(format!("laurel-ownexe-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let mut l = Laurel { home: home.clone(), cfg: Default::default() };
+        l.cfg.gpu = "amd".into();
+        let b = Build { id: "darner".into(), name: "darner".into(), kind: "exe".into(), source: "/somewhere/target/release".into(), exe: "/somewhere/target/release/victory.exe".into(), ..Default::default() };
+        l.cfg.builds.push(b.clone());
+        assert_eq!(auto(&l, &b).0, Kind::Xmem);
+        assert_eq!(l.exe(&b), PathBuf::from("/somewhere/target/release/victory.exe"));
+        assert!(crate::backend::command(&l, &b, "build").is_none());
+        // no source here: nothing to patch or key
+        assert!(build_key(&l, &b).is_none());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// A build kept per patch set: turning a patch off and on again puts back the build made with

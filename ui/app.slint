@@ -174,6 +174,7 @@ export component App inherits Window {
     in property <string> app-version;
     in-out property <int> builds-tab;
     in property <string> patches-of;
+    in property <bool> b-own-exe;
     in property <[Opt]> build-patches;
     in-out property <int> settings-tab;
     in property <[Opt]> game-opts;
@@ -538,13 +539,14 @@ export component App inherits Window {
         if builds-tab == 0: VerticalLayout {
             spacing: 10px;
             Text {
-                text: "Every build runs on the xmem runtime (its patched RADV, vkd3d-proton and Wine). Put repos in the Laurel folder's repos/ (or link them there): they show up here and are built.";
+                text: "Three ways to add a build: a repo in the Laurel folder's repos/ (or linked there, or from GitHub below), which Laurel builds and updates; or an .exe you build yourself, which Laurel only runs, with its settings (runtime, Proton, options). Each runs on xmem's runtime, its own, or Proton (Settings → Runtime).";
                 color: Theme.muted; font-size: Theme.small; wrap: word-wrap;
             }
             HorizontalLayout {
                 spacing: 8px;
                 Btn { text: "Open repos folder"; clicked => { open-folder("repos"); } }
                 Btn { text: "Link a repo…"; clicked => { item-act("builds", "link"); } }
+                Btn { text: "Add an exe…"; clicked => { item-act("builds", "exe"); } }
                 Btn { text: "Look again"; clicked => { item-act("builds", "rescan"); } }
             }
             HorizontalLayout {
@@ -560,12 +562,12 @@ export component App inherits Window {
             SectionTitle { text: "SELECTED BUILD"; height: 26px; vertical-alignment: bottom; }
             Text { text: b-detail; color: Theme.muted; font-size: Theme.small; wrap: char-wrap; min-width: 0px; }
             Row { label: "Name"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-name; } }
-            Row { label: "Source"; note: "The repo folder"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-source; } }
+            if !b-own-exe: Row { label: "Source"; note: "The repo folder"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-source; } }
             if b-branches.length > 0: Row {
                 label: "Branch"; note: "Updates follow it";
                 Select { width: 300px; y: (parent.height - self.height) / 2; choices: b-branches; index: b-branch-index; enabled: !busy && !playing; chosen(i) => { build-branch(i); } }
             }
-            Row { label: "Executable"; note: "Only to use one from elsewhere"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-exe; placeholder: "found in the repo"; } }
+            Row { label: "Executable"; note: b-own-exe ? "Your exe: rebuild it yourself, Laurel runs it as it is" : "Only to use one from elsewhere"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-exe; placeholder: "found in the repo"; } }
             HorizontalLayout {
                 spacing: 8px;
                 Btn { text: "Save"; primary: true; clicked => { build-save(); } }
@@ -593,7 +595,7 @@ export component App inherits Window {
             spacing: 0px;
             SectionTitle { text: "PATCHES · " + patches-of; height: 26px; vertical-alignment: bottom; }
             Text { text: "Pick the build on the Builds tab. A patch goes on or off by itself; a build made before with the same patches comes back without building again."; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
-            Row {
+            if !b-own-exe: Row {
                 label: "Test a PR"; note: "One or several; each a patch of this build, on or off below";
                 HorizontalLayout {
                     spacing: 6px; width: 300px;

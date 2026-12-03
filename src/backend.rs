@@ -661,6 +661,8 @@ XWIN_ACCEPT_LICENSE=true ./setup.sh"#,
             env: vec![(s("PREFIXES"), runtime::prefixes_dir(l).display().to_string()), (s("NAME"), s("xmem")), (s("LAUREL_OFF_PRS"), runtime::off_prs(l, "xmem"))],
             cwd: x,
         }),
+        // an exe of one's own is built by its owner
+        "build" if b.kind == "exe" => None,
         "build" if b.kind == "xmem" => Some(Cmd { argv: vec![x.join("build.sh").display().to_string()], env: vec![], cwd: x }),
         "build" => {
             let src = l.source(b);
@@ -1234,8 +1236,11 @@ fn game_and_build(l: &Laurel, b: &Build, out: &mut Vec<CheckRow>) {
     } else {
         "not built yet".into()
     };
-    // the tools a build needs, before it is tried: what to install, not cargo's own advice
-    if !crate::advice::has("cargo") {
+    // an exe of one's own: built by its owner, only run here
+    if b.kind == "exe" {
+        let when = detail.trim_start_matches("built ").to_string();
+        out.push(row("build", have, "Build", if have { format!("your exe, from {when}: {}", util::tilde(&exe)) } else { format!("{} is not there: build it, or choose it again under Builds", util::tilde(&exe)) }, ""));
+    } else if !crate::advice::has("cargo") {
         out.push(row("build", have, "Build", crate::advice::install("cargo"), ""));
     } else if !crate::advice::has("cargo-xwin") {
         out.push(row("xwin", have, "Build", "cargo-xwin is not installed (it builds for Windows): Install runs `cargo install --locked cargo-xwin`".into(), "Install"));

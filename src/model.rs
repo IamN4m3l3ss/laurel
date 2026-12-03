@@ -29,7 +29,8 @@ pub struct Build {
     pub runtime: String,
     pub id: String,
     pub name: String,
-    /// "xmem": the runtime's own build; "repo": another repo's, run on the runtime.
+    /// "xmem": the runtime's own build; "repo": another repo's, run on the runtime; "exe": an exe
+    /// built elsewhere (by its owner), only run: Laurel builds, updates and patches nothing of it.
     pub kind: String,
     pub source: String,
     pub exe: String,

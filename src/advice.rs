@@ -33,9 +33,68 @@ fn manager() -> Option<(&'static str, &'static str)> {
         .map(|(_, cmd, family)| (cmd, family))
 }
 
-/// The package that has a program, per distro family (arch, debian, fedora, suse).
+/// The libraries Mesa (RADV) is built against, as pkg-config names with the versions it needs (the
+/// list xmem's setup.sh checks). A runtime set up from an older setup.sh (a fork) did not check them:
+/// its Mesa step stopped part way, in Mesa's own configure, with no word of what to install.
+pub const MESA_LIBS: [(&str, &str); 15] = [
+    ("libdrm", "libdrm >= 2.4.133"),
+    ("libdrm_amdgpu", "libdrm_amdgpu >= 2.4.133"),
+    ("xcb", "xcb"),
+    ("xcb-randr", "xcb-randr"),
+    ("x11-xcb", "x11-xcb"),
+    ("xcb-dri3", "xcb-dri3 >= 1.13"),
+    ("xcb-present", "xcb-present >= 1.13"),
+    ("xcb-shm", "xcb-shm"),
+    ("xcb-sync", "xcb-sync"),
+    ("xshmfence", "xshmfence >= 1.1"),
+    ("xcb-xfixes", "xcb-xfixes"),
+    ("xrandr", "xrandr >= 1.3"),
+    ("wayland-client", "wayland-client >= 1.18"),
+    ("wayland-server", "wayland-server >= 1.18"),
+    ("wayland-protocols", "wayland-protocols >= 1.49"),
+];
+
+/// Mesa's libraries not there (or too old), by name; none checked without pkg-config (it is
+/// asked for on its own then).
+pub fn mesa_libs_missing() -> Vec<String> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    // asked on every refresh: the answer is kept 10 minutes (15 pkg-config runs each time made
+    // Laurel slow), and asked again sooner only by a restart
+    static LAST: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
+    if let Some((at, v)) = LAST.lock().unwrap().as_ref() {
+        if at.elapsed() < Duration::from_secs(600) {
+            return v.clone();
+        }
+    }
+    let v = mesa_libs_check();
+    *LAST.lock().unwrap() = Some((Instant::now(), v.clone()));
+    v
+}
+
+fn mesa_libs_check() -> Vec<String> {
+    if !has("pkg-config") {
+        return vec![];
+    }
+    MESA_LIBS.iter().filter(|(_, spec)| !std::process::Command::new("pkg-config").args(["--exists", spec]).status().is_ok_and(|s| s.success())).map(|(n, _)| n.to_string()).collect()
+}
+
+/// The package that has a program (or one of Mesa's libraries), per distro family.
 fn package(program: &str, family: &str) -> Option<&'static str> {
     let row: [&str; 4] = match program {
+        "libdrm" | "libdrm_amdgpu" => ["libdrm", "libdrm-dev", "libdrm-devel", "libdrm-devel"],
+        "xcb" => ["libxcb", "libxcb1-dev", "libxcb-devel", "libxcb-devel"],
+        "xcb-randr" => ["libxcb", "libxcb-randr0-dev", "libxcb-devel", "libxcb-devel"],
+        "xcb-dri3" => ["libxcb", "libxcb-dri3-dev", "libxcb-devel", "libxcb-devel"],
+        "xcb-present" => ["libxcb", "libxcb-present-dev", "libxcb-devel", "libxcb-devel"],
+        "xcb-shm" => ["libxcb", "libxcb-shm0-dev", "libxcb-devel", "libxcb-devel"],
+        "xcb-sync" => ["libxcb", "libxcb-sync-dev", "libxcb-devel", "libxcb-devel"],
+        "xcb-xfixes" => ["libxcb", "libxcb-xfixes0-dev", "libxcb-devel", "libxcb-devel"],
+        "x11-xcb" => ["libx11", "libx11-xcb-dev", "libX11-devel", "libX11-devel"],
+        "xshmfence" => ["libxshmfence", "libxshmfence-dev", "libxshmfence-devel", "libxshmfence-devel"],
+        "xrandr" => ["libxrandr", "libxrandr-dev", "libXrandr-devel", "libXrandr-devel"],
+        "wayland-client" | "wayland-server" => ["wayland", "libwayland-dev", "wayland-devel", "wayland-devel"],
+        "wayland-protocols" => ["wayland-protocols", "wayland-protocols", "wayland-protocols-devel", "wayland-protocols-devel"],
         "cargo" | "rustup" | "rustc" => ["rustup", "rustup", "rustup", "rustup"],
         "lld-link" | "ld.lld" | "lld" => ["lld", "lld", "lld", "lld"],
         "clang" | "clang-cl" => ["clang", "clang", "clang", "clang"],
@@ -93,13 +152,20 @@ pub fn install(program: &str) -> String {
 /// (gamescope, MangoHud, folder pickers, umu-run).
 pub fn missing(l: &crate::model::Laurel, b: &crate::model::Build) -> (Vec<String>, Vec<String>) {
     use crate::runtime::{self, Kind};
-    let mut need: Vec<String> = ["git", "curl", "unzip", "tar", "cargo", "cargo-xwin"].map(String::from).to_vec();
+    // (an exe of one's own is built elsewhere: no Rust needed for it, only for a runtime that is)
+    let mut need: Vec<String> = if b.kind == "exe" { vec![] } else { ["git", "curl", "unzip", "tar", "cargo", "cargo-xwin"].map(String::from).to_vec() };
     let mut want: Vec<String> = vec!["zenity".into()];
     match runtime::kind(l, b) {
         Kind::Xmem | Kind::Own => {
             // what the runtime's own setup.sh checks for (exact for any version or fork of it)
             need.extend(setup_tools(&runtime::root(l, b)));
             need.push("meson".into());
+            // a runtime that builds its own Mesa needs its libraries (checked here for any setup.sh,
+            // also an older one that does not check them itself)
+            if crate::util::read(runtime::root(l, b).join("setup.sh")).contains("step_mesa") {
+                need.push("pkg-config".into());
+                need.extend(mesa_libs_missing().into_iter().map(|n| format!("lib:{n}")));
+            }
             // there but too old for vkd3d-proton: counted as missing (an upgrade installs it),
             // unless the runtime's setup works around it (Laurel's mingw11 patch defines the one
             // constant they lack)
@@ -122,7 +188,8 @@ pub fn missing(l: &crate::model::Laurel, b: &crate::model::Build) -> (Vec<String
     let absent = |mut v: Vec<String>| {
         v.dedup();
         let mut seen = vec![];
-        v.retain(|p| !seen.contains(p) && { seen.push(p.clone()); true } && (p == "mingw-w64-headers" || !has(p)));
+        // ("lib:" names are Mesa's libraries, found missing already)
+        v.retain(|p| !seen.contains(p) && { seen.push(p.clone()); true } && (p == "mingw-w64-headers" || p.starts_with("lib:") || !has(p)));
         v
     };
     (absent(need), absent(want))
@@ -187,7 +254,7 @@ pub fn install_all<S: AsRef<str>>(programs: &[S]) -> String {
                 after.insert(0, "rustup default stable".into());
             }
             other => {
-                if let Some(pkg) = fam.and_then(|(_, f)| package(other, f)) {
+                if let Some(pkg) = fam.and_then(|(_, f)| package(other.trim_start_matches("lib:"), f)) {
                     if !pkgs.contains(&pkg) {
                         pkgs.push(pkg);
                     }
@@ -207,6 +274,11 @@ pub fn install_all<S: AsRef<str>>(programs: &[S]) -> String {
 pub fn explain(lines: &[String]) -> Option<String> {
     let text = lines.join("\n");
     let find = |re: &str| regex::Regex::new(re).unwrap().captures(&text).map(|c| c.get(1).map(|m| m.as_str().to_string()).unwrap_or_default());
+    // Mesa's configure (meson) missing a library: the runtime's setup did not check for it first
+    if let Some(dep) = find(r#"(?:Dependency|Run-time dependency) "?([A-Za-z0-9_+.-]+)"?[^\n]*(?:not found|found: NO)"#) {
+        let pkg = manager().and_then(|(cmd, f)| package(&dep, f).map(|p| format!(": run `{cmd} {p}`"))).unwrap_or_default();
+        return Some(format!("Building the runtime's Mesa stopped: the library {dep} is not installed (its development package){pkg}, then Set up again. Status lists every library Mesa needs."));
+    }
     // an old gamescope (Ubuntu's, Mint's) that does not know an option Laurel passed
     if let Some(opt) = find(r"gamescope: unrecognized option '([^']+)'") {
         return Some(format!("Your gamescope is too old for {opt}. Laurel leaves out the options it does not list, so this one was needed: update gamescope, or set Display to Borderless or Window."));
@@ -316,6 +388,9 @@ mod tests {
             known = mingw_headers_ok();
         }
         assert_eq!(known.is_some(), has("x86_64-w64-mingw32-gcc"));
+        // Mesa's configure stopping on a library: named, with its package
+        let said = explain(&["meson.build:2003:15: ERROR: Dependency \"libdrm_amdgpu\" not found, tried pkgconfig".to_string()]).unwrap();
+        assert!(said.contains("libdrm_amdgpu"), "{said}");
         assert!(explain(&lines("gamescope: unrecognized option '--foo'")).unwrap().contains("too old for --foo"));
         let first = explain(&lines("install first: clang-cl flex bison")).unwrap();
         assert!(first.contains("clang-cl, flex, bison"), "{first}");

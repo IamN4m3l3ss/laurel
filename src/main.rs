@@ -41,6 +41,7 @@ enum Async {
     Notice(String),
     Sources(Vec<saves::SaveSet>),
     Sizes(Vec<(PathBuf, u64)>),
+    AddExe(PathBuf),
     MoveTo(PathBuf),
     ZroxFile(PathBuf),
 }
@@ -1061,6 +1062,9 @@ fn refresh_saves(app: &App, st: &mut State, b: &Build) {
 fn build_patch_rows(st: &mut State) -> (String, Vec<Opt>) {
     st.patch_rows.clear();
     let Some(b) = st.l.cfg.builds.get(st.sel).cloned() else { return (String::new(), vec![]) };
+    if b.kind == "exe" {
+        return (format!("{} (your exe: patch its source and build it yourself)", b.name), vec![]);
+    }
     let target = if b.kind == "xmem" { "xmem".to_string() } else { b.id.clone() };
     let mut rows = vec![];
     for p in runtime::patches(&st.l, &target) {
@@ -1095,7 +1099,9 @@ fn refresh_builds(app: &App, st: &mut State) {
             let src = l.source(x);
             let exe = l.exe(x);
             let up = ups.get(if x.kind == "xmem" { "xmem" } else { &x.id });
-            let state = if !src.exists() {
+            let state = if x.kind == "exe" {
+                if exe.exists() { format!("your exe · {}", util::tilde(&exe)) } else { format!("exe missing: {}", util::tilde(&exe)) }
+            } else if !src.exists() {
                 "source missing".to_string()
             } else if exe.exists() {
                 format!("built · {}", exe.file_name().unwrap_or_default().to_string_lossy())
@@ -1103,10 +1109,10 @@ fn refresh_builds(app: &App, st: &mut State) {
                 "not built".into()
             };
             let git = if src.join(".git").exists() { " · git" } else { "" };
-            let (action, primary) = if up.is_some() { ("Update", true) } else if !exe.exists() && src.exists() { ("Build", true) } else { ("Rebuild", false) };
+            let (action, primary) = if x.kind == "exe" { ("", false) } else if up.is_some() { ("Update", true) } else if !exe.exists() && src.exists() { ("Build", true) } else { ("Rebuild", false) };
             Item {
                 key: ss(&x.id),
-                title: ss(format!("{}{}", x.name, if x.kind == "xmem" { "  (the runtime)" } else { "" })),
+                title: ss(format!("{}{}", x.name, match x.kind.as_str() { "xmem" => "  (the runtime)", "exe" => "  (your exe)", _ => "" })),
                 detail: ss(format!("{state}{git}{}", up.map(|(n, _)| format!(" · {n} new on GitHub")).unwrap_or_default())),
                 icon: icon(if x.kind == "xmem" { "layers" } else { "build" }),
                 action: ss(action),
@@ -1130,7 +1136,8 @@ fn refresh_builds(app: &App, st: &mut State) {
         let cloned = x.kind == "repo" && Path::new(&x.source).starts_with(l.home.join("repos")) && Path::new(&x.source).symlink_metadata().is_ok_and(|m| m.is_dir()) && !Path::new(&x.source).parent().is_some_and(|p| p != l.home.join("repos"));
         app.set_build_removable(x.kind != "xmem");
         app.set_remove_confirm(ss(if cloned { "Click again: remove and delete the clone" } else { "Click again to remove" }));
-        app.set_b_detail(ss(format!("{} · saves in {} · exe {}", if x.kind == "xmem" { "the xmem runtime's own build" } else { "a repo run on the xmem runtime" }, l.saves(x).display(), l.exe(x).display())));
+        app.set_b_detail(ss(format!("{} · saves in {} · exe {}", match x.kind.as_str() { "xmem" => "the xmem runtime's own build", "exe" => "an exe you build yourself: Laurel only runs it (no build, update or patches)", _ => "a repo, built and run by Laurel" }, l.saves(x).display(), l.exe(x).display())));
+        app.set_b_own_exe(x.kind == "exe");
     }
     // the game folder, where the first start points to (the rest of Laurel's own is in Settings)
     let game: Vec<Opt> = global_rows(st).into_iter().filter(|o| o.id.starts_with("g:game") || o.id == "g:pickgame").collect();
@@ -1688,6 +1695,22 @@ fn tick(app: &App, st: &mut State) {
             Async::GameDir(p) => {
                 st.l.cfg.game_dir = p.display().to_string();
                 st.l.save();
+            }
+            Async::AddExe(p) => {
+                if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) {
+                    st.flash("Choose the game's .exe (the build's own, e.g. target/…/release/victory.exe)", false);
+                } else if let Some(b) = st.l.cfg.builds.iter().find(|b| b.kind == "exe" && Path::new(&b.exe) == p.as_path()) {
+                    st.flash(&format!("{} is already a build: {}", p.display(), b.name), false);
+                } else {
+                    // named after its folder above target/ (the repo it was built in), else the exe's folder
+                    let name = p.ancestors().find(|a| a.join("target").is_dir() || a.join(".git").exists()).and_then(|a| a.file_name()).or_else(|| p.parent().and_then(|d| d.file_name())).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "my build".into());
+                    let id = st.l.unique_id(&name);
+                    st.l.cfg.builds.push(Build { id: id.clone(), name: name.clone(), kind: "exe".into(), source: p.parent().unwrap_or(Path::new("/")).display().to_string(), exe: p.display().to_string(), ..Default::default() });
+                    st.sel = st.l.cfg.builds.len() - 1;
+                    st.l.cfg.current = id;
+                    st.l.save();
+                    st.flash(&format!("Added {name}: your exe, run with Laurel's settings (rebuild it yourself; Laurel uses the file as it is)"), true);
+                }
             }
             Async::LinkRepo(p) => {
                 let repos = st.l.home.join("repos");
@@ -2453,6 +2476,7 @@ fn wire(app: &App, s: &S) {
                 }
             }
             ("builds", "link") => pick(st, "A repo (or a folder of them)", true, Async::LinkRepo),
+            ("builds", "exe") => pick(st, "Your build's .exe", false, Async::AddExe),
             ("builds", "rescan") => {
                 let added = st.l.discover();
                 st.l.save();
@@ -2516,7 +2540,9 @@ fn wire(app: &App, s: &S) {
         refresh(&app, st);
     });
     cb!(on_build_pr, |st, app, input: SharedString| {
-        if let Some(b) = st.l.cfg.builds.get(st.sel).cloned() {
+        if st.l.cfg.builds.get(st.sel).is_some_and(|b| b.kind == "exe") {
+            st.flash("An exe of your own has no source here: apply the PR in your repo and build it", false);
+        } else if let Some(b) = st.l.cfg.builds.get(st.sel).cloned() {
             let target = if b.kind == "xmem" { "xmem".to_string() } else { b.id.clone() };
             // several at once: "163, 166", "163 166" or links, each fetched, then all applied in one go
             let asked: Vec<&str> = input.split([',', ' ', ';', '\n']).map(str::trim).filter(|t| !t.is_empty()).collect();
