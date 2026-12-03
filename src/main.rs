@@ -2672,8 +2672,10 @@ fn wire(app: &App, s: &S) {
             let in_repos = src.parent() == Some(home.join("repos").as_path());
             let cloned = in_repos && src.symlink_metadata().is_ok_and(|m| m.is_dir());
             let linked = in_repos && src.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink());
+            // (deleted in the background: a clone and a cache are many files)
+            let mut gone_dirs = vec![];
             if cloned {
-                let _ = std::fs::remove_dir_all(&src);
+                gone_dirs.push(src.clone());
             } else if linked {
                 // the link only (remove_file never follows it): the folder stays where it is
                 let _ = std::fs::remove_file(&src);
@@ -2682,9 +2684,10 @@ fn wire(app: &App, s: &S) {
             }
             // (an id that is empty or a path would name all of cache/ or builds/, or more)
             if !gone.id.is_empty() && !gone.id.contains(['/', '\\']) && gone.id != ".." && gone.id != "." && gone.id != model::SHARED_CACHE {
-                let _ = std::fs::remove_dir_all(home.join("cache").join(&gone.id));
-                let _ = std::fs::remove_dir_all(home.join("builds").join(&gone.id));
+                gone_dirs.push(home.join("cache").join(&gone.id));
+                gone_dirs.push(home.join("builds").join(&gone.id));
             }
+            util::delete_later(&home, gone_dirs);
             if st.l.cfg.current == gone.id {
                 st.l.cfg.current = st.l.cfg.builds.first().map(|b| b.id.clone()).unwrap_or_default();
             }
@@ -2777,6 +2780,7 @@ fn new_state() -> State {
     let first = l.cfg.builds.is_empty();
     let _ = first;
     firstrun::ensure(&mut l);
+    util::empty_trash(&l.home);
     l.discover();
     firstrun::git_file_modes(&l);
     firstrun::ship_to_forks(&l);

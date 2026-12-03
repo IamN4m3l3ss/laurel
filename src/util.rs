@@ -169,10 +169,60 @@ pub fn open(p: impl AsRef<Path>) {
 
 #[cfg(test)]
 mod tests {
+    /// A folder deleted later is gone from its place at once, and from the trash soon after.
+    #[test]
+    fn deletes_in_the_background() {
+        let home = std::env::temp_dir().join(format!("laurel-trash-{}", std::process::id()));
+        let d = home.join("repos/big");
+        std::fs::create_dir_all(d.join("a/b")).unwrap();
+        std::fs::write(d.join("a/b/f"), "x").unwrap();
+        super::delete_later(&home, vec![d.clone(), home.join("missing")]);
+        assert!(!d.exists());
+        for _ in 0..100 {
+            if std::fs::read_dir(home.join(".trash")).unwrap().next().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(std::fs::read_dir(home.join(".trash")).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn clip_cuts_on_characters() {
         assert_eq!(super::clip("abc", 5), "abc");
         assert_eq!(super::clip("ééé", 2), "éé…");
         assert_eq!(super::clip("a…b…c", 3), "a…b…");
+    }
+}
+
+/// Folders deleted without waiting: each is renamed into `<home>/.trash` (instant on the same drive)
+/// and removed there by a thread of its own; one that cannot be renamed is removed by that thread
+/// where it is. Deleting a clone or a cache took half a minute on an NTFS drive, the window frozen.
+pub fn delete_later(home: &Path, paths: Vec<PathBuf>) {
+    let trash = home.join(".trash");
+    let _ = std::fs::create_dir_all(&trash);
+    let moved: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|p| p.symlink_metadata().is_ok())
+        .enumerate()
+        .map(|(i, p)| {
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let to = trash.join(format!("{name}-{}-{}-{i}", std::process::id(), now() as u64));
+            if std::fs::rename(&p, &to).is_ok() { to } else { p }
+        })
+        .collect();
+    std::thread::spawn(move || {
+        for p in moved {
+            let _ = if p.is_dir() && !p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        }
+    });
+}
+
+/// What a delete left in `<home>/.trash` (Laurel closed before it was done): removed in the background.
+pub fn empty_trash(home: &Path) {
+    let left: Vec<PathBuf> = std::fs::read_dir(home.join(".trash")).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    if !left.is_empty() {
+        delete_later(home, left);
     }
 }
