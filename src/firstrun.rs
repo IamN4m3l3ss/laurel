@@ -11,7 +11,7 @@ const PATCHES: &[(&str, &str)] = &[
     ("fsr3.patch", include_str!("../assets/patches/xmem/fsr3.patch")),
 ];
 
-/// The fsr3 patch on where the GPU has no FSR 4 (RDNA 2 and 3, other vendors), off on RDNA 4 where
+/// The fsr3 patch on where the GPU has no FSR 4 (RDNA 2, other vendors), off on RDNA 3 and 4 where
 /// FSR 4 is used. Set for each runtime and fork that has it, again only when the GPU found changes:
 /// a switch made by hand in Builds → Patches stays.
 pub fn fsr3_by_gpu(l: &mut Laurel, gpu: u8) {
@@ -31,6 +31,9 @@ pub fn fsr3_by_gpu(l: &mut Laurel, gpu: u8) {
         let _ = std::fs::write(&mark, gpu.to_string());
     }
 }
+/// Patches shipped before in another form: a copy still as shipped then (not edited since) is
+/// replaced by today's (xmem moved on under it).
+const REPLACED: &[(&str, &str)] = &[("fsr3.patch", include_str!("../assets/patches/old/fsr3-0.11.19.patch"))];
 const HUD: &str = include_str!("../assets/hud-stats.sh");
 
 pub fn ensure(l: &mut Laurel) {
@@ -46,6 +49,14 @@ pub fn ensure(l: &mut Laurel) {
     }
     if written != shipped {
         let _ = std::fs::write(&shipped_file, written);
+    }
+    for (name, old) in REPLACED {
+        let p = dir.join(name);
+        if read(&p) == *old {
+            if let Some((_, text)) = PATCHES.iter().find(|(n, _)| n == name) {
+                let _ = std::fs::write(&p, text);
+            }
+        }
     }
     // xmem took "Make pipelines first" in itself (VICTORY_WARM): Laurel's patch for it goes
     if read(l.xmem().join("apps/victory/src/run.rs")).contains("VICTORY_WARM\")") {

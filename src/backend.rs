@@ -475,6 +475,11 @@ pub fn fsr_choices(l: &Laurel, b: &Build) -> Vec<(&'static str, Option<&'static 
     }).collect()
 }
 
+/// The build's xmem takes FSR 3.1 by itself where FSR 4.1 is not offered (upstream since PR 324).
+pub fn fsr3_auto(l: &Laurel, b: &Build) -> bool {
+    read(l.source(b).join("crates/victory-hle/src/modules/fidelityfx.rs")).contains("fallback_3_1")
+}
+
 /// The build's source has Laurel's fsr3 patch in it (xmem takes FSR 3.1 when asked).
 pub fn fsr3_ready(l: &Laurel, b: &Build) -> bool {
     read(l.source(b).join("crates/victory-hle/src/modules/fidelityfx.rs")).contains("VICTORY_FSR_VERSION")

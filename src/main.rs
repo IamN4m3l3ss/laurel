@@ -338,7 +338,7 @@ fn opt_row(st: &mut State, d: &options::Def, b: &Build, cat: &Catalog) -> Option
         o.enabled = b.console != "series-s";
         if !o.enabled {
             o.note = ss("Series X only");
-        } else if backend::gpu_fsr() == 3 && !backend::fsr3_ready(l, b) {
+        } else if backend::gpu_fsr() == 3 && !backend::fsr3_ready(l, b) && !backend::fsr3_auto(l, b) {
             o.note = ss("FSR 3 needs Laurel's fsr3 patch in this build (Builds → Patches)");
         } else if backend::gpu_fsr() == 3 {
             o.note = ss("your GPU has no FSR 4: AMD's FSR 3.1");
