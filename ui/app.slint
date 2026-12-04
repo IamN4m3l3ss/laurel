@@ -134,6 +134,10 @@ export component App inherits Window {
     in property <bool> busy;
     // body
     in property <[Opt]> launch;
+    // the launch card's other options, under More options (folded as last left)
+    in property <[Opt]> launch-more;
+    in property <string> launch-more-note;
+    in-out property <bool> more-open;
     in property <[Check]> checks;
     in property <string> update-note;
     in property <bool> update-can;
@@ -327,6 +331,23 @@ export component App inherits Window {
                                     chosen(id, idx) => { opt-chosen(id, idx); }
                                     text-done(id, t) => { opt-text(id, t); }
                                     action(id) => { opt-action(id); }
+                                }
+                            }
+                            if launch-more.length > 0: VerticalLayout {
+                                padding-top: 8px; spacing: 2px;
+                                Disclosure { text: "MORE OPTIONS"; open <=> more-open; toggled(v) => { section-toggled("more", v); } }
+                                if !more-open: Text { text: launch-more-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
+                            }
+                            if more-open: VerticalLayout {
+                                for o[i] in launch-more: VerticalLayout {
+                                    if i > 0: Rectangle { height: 1px; background: Theme.border.with-alpha(0.6); }
+                                    OptView {
+                                        opt: o;
+                                        toggled(id, v) => { opt-toggled(id, v); }
+                                        chosen(id, idx) => { opt-chosen(id, idx); }
+                                        text-done(id, t) => { opt-text(id, t); }
+                                        action(id) => { opt-action(id); }
+                                    }
                                 }
                             }
                         }

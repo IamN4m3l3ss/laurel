@@ -368,6 +368,14 @@ fn opt_row(st: &mut State, d: &options::Def, b: &Build, cat: &Catalog) -> Option
     Some(o)
 }
 
+/// The launch card's options shown without opening More options: what most change before playing.
+const LAUNCH_FIRST: &[&str] = &["display", "VICTORY_OUTPUT", "VICTORY_FRAME_INTERVAL_MS", "VICTORY_FSR_4K", "fg", "r:controller"];
+
+/// The launch card: (shown, under More options).
+fn launch_split(rows: Vec<Opt>) -> (Vec<Opt>, Vec<Opt>) {
+    rows.into_iter().partition(|o| LAUNCH_FIRST.contains(&o.id.as_str()))
+}
+
 fn launch_rows(st: &mut State, b: &Build) -> Vec<Opt> {
     let cat = st.catalog(b);
     let mut rows: Vec<Opt> = DEFS.iter().filter(|d| d.place == MAIN).filter_map(|d| opt_row(st, d, b, &cat)).collect();
@@ -405,7 +413,7 @@ fn settings_groups(st: &mut State, b: &Build, search: &str) -> Vec<Group> {
         let main: Vec<Opt> = DEFS
             .iter()
             .filter(|d| d.place == MAIN && matches(search, &[d.label, d.id]))
-            .map(|d| Opt { id: ss(d.id), label: ss(d.label), note: ss(""), kind: 4, choices: model(vec![]), index: 0, on: false, text: ss(""), enabled: true, action: ss(""), chip: ss("on the main screen") })
+            .map(|d| Opt { id: ss(d.id), label: ss(d.label), note: ss(""), kind: 4, choices: model(vec![]), index: 0, on: false, text: ss(""), enabled: true, action: ss(""), chip: ss(if LAUNCH_FIRST.contains(&d.id) { "on the main screen" } else { "main screen · More options" }) })
             .collect();
         if !main.is_empty() {
             out.push(Group { title: ss("ON THE MAIN SCREEN"), note: ss(""), opts: model(main) });
@@ -874,8 +882,12 @@ fn refresh(app: &App, st: &mut State) {
         app.set_has_art(false);
     }
     refresh_live(app, st);
-    let launch = launch_rows(st, &b);
+    let (launch, more) = launch_split(launch_rows(st, &b));
+    // folded, it says what is inside: nothing is hidden without a trace
+    let names: Vec<String> = more.iter().map(|o| o.label.split(" (").next().unwrap_or_default().to_string()).collect();
+    app.set_launch_more_note(ss(names.join(" · ")));
     sync(app.get_launch(), launch, same_opt, |m| app.set_launch(m));
+    sync(app.get_launch_more(), more, same_opt, |m| app.set_launch_more(m));
     refresh_checks(app, st);
     refresh_sheet(app, st);
 }
@@ -2108,6 +2120,7 @@ fn wire(app: &App, s: &S) {
     {
         let st = s.borrow();
         app.set_status_open(section_open(&st.l, "status", false));
+        app.set_more_open(section_open(&st.l, "more", false));
     }
     cb!(on_section_toggled, |st, _app, name: SharedString, open: bool| {
         st.l.cfg.sections.insert(name.to_string(), open);
@@ -3028,8 +3041,8 @@ fn main() -> Result<(), slint::PlatformError> {
         for l in s.borrow().laurel_lines.iter().filter(|l| l.contains("ui")) {
             println!("  {l}");
         }
-        let launch = app.get_launch();
-        let console = (0..launch.row_count()).filter_map(|i| launch.row_data(i)).find(|o| o.id == "console");
+        let (launch, more) = (app.get_launch(), app.get_launch_more());
+        let console = (0..launch.row_count()).filter_map(|i| launch.row_data(i)).chain((0..more.row_count()).filter_map(|i| more.row_data(i))).find(|o| o.id == "console");
         println!("console row index now: {:?}", console.map(|o| o.index));
         return Ok(());
     }
@@ -3137,4 +3150,23 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     let _ = Model::row_count(&app.get_launch());
     app.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The launch card's first options are real ones (a renamed id would drop it off the main
+    /// screen without a word), and the controller is among them.
+    #[test]
+    fn launch_first_names_real_options() {
+        for id in LAUNCH_FIRST {
+            assert!(*id == "r:controller" || DEFS.iter().any(|d| d.id == *id && d.place == MAIN), "{id} is not an option on the main screen");
+        }
+        let o = |id: &str| opt(id, id, String::new(), 0);
+        let (first, more) = launch_split(vec![o("console"), o("display"), o("hud"), o("r:controller"), o("r:zrox")]);
+        let ids = |v: &[Opt]| v.iter().map(|o| o.id.to_string()).collect::<Vec<_>>();
+        assert_eq!(ids(&first), ["display", "r:controller"]);
+        assert_eq!(ids(&more), ["console", "hud", "r:zrox"]);
+    }
 }
