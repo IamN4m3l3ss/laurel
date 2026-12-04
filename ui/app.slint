@@ -175,10 +175,6 @@ export component App inherits Window {
     in property <bool> busy;
     // body
     in property <[Opt]> launch;
-    // the launch card's other options, under More options (folded as last left)
-    in property <[Opt]> launch-more;
-    in property <string> launch-more-note;
-    in-out property <bool> more-open;
     in property <[Check]> checks;
     in property <string> update-note;
     in property <bool> update-can;
@@ -197,8 +193,6 @@ export component App inherits Window {
     // panels
     in-out property <string> sheet;
     in property <[Group]> groups;
-    in property <[Group]> groups-advanced;
-    in-out property <bool> game-adv-open;
     in property <[SwitchRow]> switches;
     in property <string> switches-note;
     in property <string> extra-env;
@@ -219,11 +213,8 @@ export component App inherits Window {
     in property <bool> build-removable;
     in property <string> remove-confirm;
     in-out property <bool> remove-armed;
-    in-out property <bool> add-open;
-    in-out property <bool> build-open;
+    in-out property <bool> patches-open;
     in property <[Group]> general-groups;
-    in property <[Group]> general-advanced;
-    in-out property <bool> general-adv-open;
     in property <int> log-tab;
     in property <string> game-log;
     in property <string> jobs-log;
@@ -231,7 +222,6 @@ export component App inherits Window {
     in property <[Item]> leftovers;
     in property <[Group]> runtime-groups;
     in property <string> app-version;
-    in-out property <int> builds-tab;
     in property <string> patches-of;
     in property <bool> b-own-exe;
     in property <[Opt]> build-patches;
@@ -381,23 +371,6 @@ export component App inherits Window {
                                     action(id) => { opt-action(id); }
                                 }
                             }
-                            if launch-more.length > 0: VerticalLayout {
-                                padding-top: 8px; spacing: 2px;
-                                Disclosure { text: "MORE OPTIONS"; open <=> more-open; toggled(v) => { section-toggled("more", v); } }
-                                if !more-open: Text { text: launch-more-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
-                            }
-                            if more-open: VerticalLayout {
-                                for o[i] in launch-more: VerticalLayout {
-                                    if i > 0: Rectangle { height: 1px; background: Theme.border.with-alpha(0.6); }
-                                    OptView {
-                                        opt: o;
-                                        toggled(id, v) => { opt-toggled(id, v); }
-                                        chosen(id, idx) => { opt-chosen(id, idx); }
-                                        text-done(id, t) => { opt-text(id, t); }
-                                        action(id) => { opt-action(id); }
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -544,19 +517,6 @@ export component App inherits Window {
                 text-done(id, t) => { opt-text(id, t); }
                 action(id) => { opt-action(id); }
             }
-            // for trying things, not for playing: folded (open while searching, to show what matched)
-            if groups-advanced.length > 0: VerticalLayout {
-                padding-top: 6px;
-                Disclosure { text: "ADVANCED"; open <=> game-adv-open; toggled(v) => { section-toggled("game-advanced", v); } }
-                if !game-adv-open && search == "": Text { text: "Compatibility and diagnostics: for trying things when something looks wrong"; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
-            }
-            if game-adv-open || search != "": GroupsView {
-                groups: groups-advanced;
-                toggled(id, v) => { opt-toggled(id, v); }
-                chosen(id, idx) => { opt-chosen(id, idx); }
-                text-done(id, t) => { opt-text(id, t); }
-                action(id) => { opt-action(id); }
-            }
         }
 
         // ---------------------------------------------------------------- Switches: everything the build reads
@@ -618,18 +578,6 @@ export component App inherits Window {
                 text-done(id, t) => { opt-text(id, t); }
                 action(id) => { opt-action(id); }
             }
-            VerticalLayout {
-                padding-top: 10px;
-                Disclosure { text: "ADVANCED"; open <=> general-adv-open; toggled(v) => { section-toggled("general-advanced", v); } }
-                if !general-adv-open: Text { text: "MangoHud's mode, and the pipelines of earlier builds"; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
-            }
-            if general-adv-open: GroupsView {
-                groups: general-advanced;
-                toggled(id, v) => { opt-toggled(id, v); }
-                chosen(id, idx) => { opt-chosen(id, idx); }
-                text-done(id, t) => { opt-text(id, t); }
-                action(id) => { opt-action(id); }
-            }
             HorizontalLayout {
                 height: 40px;
                 SectionTitle { text: "CLEAN UP"; vertical-alignment: bottom; horizontal-stretch: 1; }
@@ -667,12 +615,7 @@ export component App inherits Window {
         note: wait-reason;
         panel-width: 700px;
         close => { sheet = ""; }
-        HorizontalLayout {
-            spacing: 6px;
-            IconBtn { icon: @image-url("icons/layers.svg"); label: "Builds"; active: builds-tab == 0; clicked => { builds-tab = 0; } }
-            IconBtn { icon: @image-url("icons/build.svg"); label: "Patches"; active: builds-tab == 1; clicked => { builds-tab = 1; } }
-        }
-        if builds-tab == 0: VerticalLayout {
+        VerticalLayout {
             spacing: 10px;
             // yours first; a click picks the one the top bar's BUILD plays
             HorizontalLayout {
@@ -686,9 +629,9 @@ export component App inherits Window {
                 TouchArea { width: parent.width - 120px; x: 0; clicked => { remove-armed = false; build-select(i); } }
             }
             // the three ways to add one, each saying what Laurel does with it
-            Disclosure { text: "ADD A BUILD"; open <=> add-open; toggled(v) => { section-toggled("builds-add", v); } }
-            if add-open: VerticalLayout {
-                spacing: 8px; padding-left: 20px;
+            SectionTitle { text: "ADD A BUILD"; height: 26px; vertical-alignment: bottom; }
+            VerticalLayout {
+                spacing: 8px;
                 Row {
                     label: "From GitHub"; note: "Laurel downloads, builds and updates it";
                     HorizontalLayout {
@@ -711,13 +654,13 @@ export component App inherits Window {
                 }
                 Text { text: "Each runs on xmem's runtime, its own, or Proton: Settings → Runtime."; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
             }
-            // the selected one: what it is, always; its fields folded
+            // the selected one: what it is, and its fields
             VerticalLayout {
                 spacing: 2px;
-                Disclosure { text: "SELECTED BUILD · " + patches-of; open <=> build-open; toggled(v) => { section-toggled("builds-selected", v); } }
+                SectionTitle { text: "SELECTED BUILD · " + patches-of; height: 26px; vertical-alignment: bottom; }
                 Text { text: b-detail; color: Theme.muted; font-size: Theme.small; wrap: char-wrap; min-width: 0px; }
             }
-            if build-open: VerticalLayout {
+            VerticalLayout {
             spacing: 10px;
             Row { label: "Name"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-name; } }
             if !b-own-exe: Row { label: "Source"; note: "The repo folder"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-source; } }
@@ -740,12 +683,11 @@ export component App inherits Window {
                 }
             }
             }
-        }
-        // the selected build's patches: PRs and your own, each on or off
-        if builds-tab == 1: VerticalLayout {
+            // the selected build's patches: PRs and your own, each on or off (folded or not, as last left)
+            Disclosure { text: "PATCHES"; open <=> patches-open; toggled(v) => { section-toggled("patches", v); } }
+            if patches-open: VerticalLayout {
             spacing: 0px;
-            SectionTitle { text: "PATCHES · " + patches-of; height: 26px; vertical-alignment: bottom; }
-            Text { text: "Pick the build on the Builds tab. A patch goes on or off by itself; a build made before with the same patches comes back without building again."; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
+            Text { text: "The selected build's. A patch goes on or off by itself; a build made before with the same patches comes back without building again."; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
             if !b-own-exe: Row {
                 label: "Test a PR"; note: "One or several; each a patch of this build, on or off below";
                 HorizontalLayout {
@@ -764,6 +706,7 @@ export component App inherits Window {
                     action(id) => { opt-action(id); }
                 }
             }
+        }
         }
     }
 

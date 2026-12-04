@@ -368,14 +368,6 @@ fn opt_row(st: &mut State, d: &options::Def, b: &Build, cat: &Catalog) -> Option
     Some(o)
 }
 
-/// The launch card's options shown without opening More options: what most change before playing.
-const LAUNCH_FIRST: &[&str] = &["display", "VICTORY_OUTPUT", "VICTORY_FRAME_INTERVAL_MS", "VICTORY_FSR_4K", "fg", "r:controller"];
-
-/// The launch card: (shown, under More options).
-fn launch_split(rows: Vec<Opt>) -> (Vec<Opt>, Vec<Opt>) {
-    rows.into_iter().partition(|o| LAUNCH_FIRST.contains(&o.id.as_str()))
-}
-
 fn launch_rows(st: &mut State, b: &Build) -> Vec<Opt> {
     let cat = st.catalog(b);
     let mut rows: Vec<Opt> = DEFS.iter().filter(|d| d.place == MAIN).filter_map(|d| opt_row(st, d, b, &cat)).collect();
@@ -406,9 +398,6 @@ fn matches(search: &str, parts: &[&str]) -> bool {
     s.is_empty() || parts.iter().any(|p| p.to_lowercase().contains(&s))
 }
 
-/// Settings → Game's groups folded under Advanced: for trying things, not for playing.
-const GAME_ADVANCED: &[&str] = &["COMPATIBILITY", "DIAGNOSTICS"];
-
 fn settings_groups(st: &mut State, b: &Build, search: &str) -> Vec<Group> {
     let cat = st.catalog(b);
     let mut out = vec![];
@@ -416,7 +405,7 @@ fn settings_groups(st: &mut State, b: &Build, search: &str) -> Vec<Group> {
         let main: Vec<Opt> = DEFS
             .iter()
             .filter(|d| d.place == MAIN && matches(search, &[d.label, d.id]))
-            .map(|d| Opt { id: ss(d.id), label: ss(d.label), note: ss(""), kind: 4, choices: model(vec![]), index: 0, on: false, text: ss(""), enabled: true, action: ss(""), chip: ss(if LAUNCH_FIRST.contains(&d.id) { "on the main screen" } else { "main screen · More options" }) })
+            .map(|d| Opt { id: ss(d.id), label: ss(d.label), note: ss(""), kind: 4, choices: model(vec![]), index: 0, on: false, text: ss(""), enabled: true, action: ss(""), chip: ss("on the main screen") })
             .collect();
         if !main.is_empty() {
             out.push(Group { title: ss("ON THE MAIN SCREEN"), note: ss(""), opts: model(main) });
@@ -885,12 +874,8 @@ fn refresh(app: &App, st: &mut State) {
         app.set_has_art(false);
     }
     refresh_live(app, st);
-    let (launch, more) = launch_split(launch_rows(st, &b));
-    // folded, it says what is inside: nothing is hidden without a trace
-    let names: Vec<String> = more.iter().map(|o| o.label.split(" (").next().unwrap_or_default().to_string()).collect();
-    app.set_launch_more_note(ss(names.join(" · ")));
+    let launch = launch_rows(st, &b);
     sync(app.get_launch(), launch, same_opt, |m| app.set_launch(m));
-    sync(app.get_launch_more(), more, same_opt, |m| app.set_launch_more(m));
     refresh_checks(app, st);
     refresh_sheet(app, st);
 }
@@ -1072,9 +1057,8 @@ fn refresh_sheet(app: &App, st: &mut State) {
         "settings" => match app.get_settings_tab() {
             0 | 1 => {
                 let search = app.get_search().to_string();
-                let (adv, g): (Vec<Group>, Vec<Group>) = settings_groups(st, &b, &search).into_iter().partition(|g| GAME_ADVANCED.contains(&g.title.as_str()));
+                let g = settings_groups(st, &b, &search);
                 app.set_groups(model(g));
-                app.set_groups_advanced(model(adv));
                 let (sw, note, groups, index) = switch_rows(st, &b, &search);
                 app.set_switches(model(sw));
                 app.set_switches_note(ss(note));
@@ -1262,9 +1246,14 @@ fn refresh_builds(app: &App, st: &mut State) {
     app.set_build_patches(model(prows));
 }
 
-/// Settings → General's groups: (title, ids), shown; then those under Advanced.
-const GENERAL: &[(&str, &[&str])] = &[("GAME", &["g:game", "g:pickgame", "g:zrox"]), ("UPDATES", &["g:autoupdate", "g:applyupdates", "g:autobuild"]), ("LAUREL'S FOLDER", &["g:home", "g:move"])];
-const GENERAL_ADVANCED: &[(&str, &[&str])] = &[("OVERLAY", &["g:hudapp"]), ("PIPELINES OF EARLIER BUILDS", &["g:keeppipes", "g:prunepipes"])];
+/// Settings → General's groups: (title, ids).
+const GENERAL: &[(&str, &[&str])] = &[
+    ("GAME", &["g:game", "g:pickgame", "g:zrox"]),
+    ("UPDATES", &["g:autoupdate", "g:applyupdates", "g:autobuild"]),
+    ("OVERLAY", &["g:hudapp"]),
+    ("PIPELINES OF EARLIER BUILDS", &["g:keeppipes", "g:prunepipes"]),
+    ("LAUREL'S FOLDER", &["g:home", "g:move"]),
+];
 
 fn general_groups(rows: &[Opt], spec: &[(&str, &[&str])]) -> Vec<Group> {
     spec.iter()
@@ -1272,11 +1261,10 @@ fn general_groups(rows: &[Opt], spec: &[(&str, &[&str])]) -> Vec<Group> {
         .collect()
 }
 
-/// Settings → General: the game folder, updates, Laurel's folder (then Advanced) and Clean up.
+/// Settings → General: the game folder, updates, Laurel's folder and the rest of its own, and Clean up.
 fn refresh_laurel(app: &App, st: &mut State) {
     let rows = global_rows(st);
     app.set_general_groups(model(general_groups(&rows, GENERAL)));
-    app.set_general_advanced(model(general_groups(&rows, GENERAL_ADVANCED)));
     let left: Vec<Item> = st
         .leftovers
         .iter()
@@ -2164,12 +2152,7 @@ fn wire(app: &App, s: &S) {
     {
         let st = s.borrow();
         app.set_status_open(section_open(&st.l, "status", false));
-        app.set_more_open(section_open(&st.l, "more", false));
-        app.set_game_adv_open(section_open(&st.l, "game-advanced", false));
-        app.set_general_adv_open(section_open(&st.l, "general-advanced", false));
-        // no build but the runtime: how to add one, open
-        app.set_add_open(section_open(&st.l, "builds-add", st.l.cfg.builds.len() <= 1));
-        app.set_build_open(section_open(&st.l, "builds-selected", false));
+        app.set_patches_open(section_open(&st.l, "patches", false));
     }
     cb!(on_section_toggled, |st, _app, name: SharedString, open: bool| {
         st.l.cfg.sections.insert(name.to_string(), open);
@@ -3096,8 +3079,8 @@ fn main() -> Result<(), slint::PlatformError> {
         for l in s.borrow().laurel_lines.iter().filter(|l| l.contains("ui")) {
             println!("  {l}");
         }
-        let (launch, more) = (app.get_launch(), app.get_launch_more());
-        let console = (0..launch.row_count()).filter_map(|i| launch.row_data(i)).chain((0..more.row_count()).filter_map(|i| more.row_data(i))).find(|o| o.id == "console");
+        let launch = app.get_launch();
+        let console = (0..launch.row_count()).filter_map(|i| launch.row_data(i)).find(|o| o.id == "console");
         println!("console row index now: {:?}", console.map(|o| o.index));
         return Ok(());
     }
@@ -3211,20 +3194,6 @@ fn main() -> Result<(), slint::PlatformError> {
 mod tests {
     use super::*;
 
-    /// The launch card's first options are real ones (a renamed id would drop it off the main
-    /// screen without a word), and the controller is among them.
-    #[test]
-    fn launch_first_names_real_options() {
-        for id in LAUNCH_FIRST {
-            assert!(*id == "r:controller" || DEFS.iter().any(|d| d.id == *id && d.place == MAIN), "{id} is not an option on the main screen");
-        }
-        let o = |id: &str| opt(id, id, String::new(), 0);
-        let (first, more) = launch_split(vec![o("console"), o("display"), o("hud"), o("r:controller"), o("r:zrox")]);
-        let ids = |v: &[Opt]| v.iter().map(|o| o.id.to_string()).collect::<Vec<_>>();
-        assert_eq!(ids(&first), ["display", "r:controller"]);
-        assert_eq!(ids(&more), ["console", "hud", "r:zrox"]);
-    }
-
     /// Settings → General shows every option of Laurel's own once: none lost in the regrouping.
     #[test]
     fn general_has_every_global_once() {
@@ -3233,7 +3202,7 @@ mod tests {
         let body = &body[..body.find("\n}\n").unwrap()];
         let ids: Vec<&str> = body.match_indices("o(\"g:").map(|(i, _)| body[i + 3..].split('"').next().unwrap()).collect();
         assert!(ids.len() >= 10, "{ids:?}");
-        let placed: Vec<&str> = GENERAL.iter().chain(GENERAL_ADVANCED).flat_map(|(_, v)| v.iter().copied()).collect();
+        let placed: Vec<&str> = GENERAL.iter().flat_map(|(_, v)| v.iter().copied()).collect();
         for id in &ids {
             assert_eq!(placed.iter().filter(|p| *p == id).count(), 1, "{id} is not in Settings → General exactly once");
         }

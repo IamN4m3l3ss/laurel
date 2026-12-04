@@ -16,7 +16,7 @@ Build, run and switch between game builds on Linux, on AMD or NVIDIA.
 - **Runtime per build:** each build runs on what it brings. One with its own Linux runtime and
   patches is set up and run with those; one that sets itself up runs on Proton; a Windows build runs on
   the patched runtime, or on a plain Proton if you prefer. Any build can be set by hand.
-- **Settings in tabs:** the build's own settings, every switch it reads, the runtime and Laurel itself.
+- **Settings in tabs:** General (the game folder, updates, Laurel itself), the build's own settings, the runtime, and every switch it reads.
   Under Runtime: pick Wine or Proton, turn off the patched RADV, vkd3d-proton or wineserver one at a
   time, and turn patches for the runtime or any build on and off.
 - **Mod menu:** add Z-ROX once (its zip or exe) and a switch on the main screen puts its menu into
@@ -63,11 +63,12 @@ cd laurel
 ## First start
 
 1. **Pick your graphics card.**
-2. **Builds → Game folder:** choose your own copy of the game.
-3. **AMD:** **Status → Get xmem**, then **Set up**: downloads the runtime and builds its patched Mesa
-   (RADV) and vkd3d-proton. This takes a while, once.
-   **NVIDIA:** **Status → Get one** fetches an NVIDIA build, and **Get** the shader compiler.
-4. **Play.**
+2. **Press the big button until it says Play.** Until the game can start, it names the one step
+   left ("Choose game folder", then on AMD "Get runtime" and "Set up runtime", which builds the
+   patched Mesa (RADV) and vkd3d-proton once and takes a while; on NVIDIA "Get Proton", "Get shader
+   compiler" and "Get NVIDIA build"), with "Step 2 of 4" under the title. It does only that step;
+   **Prepare everything** in Status does them all.
+3. **Play.**
 
 GE-Proton 11-15 is the default Wine on both (Status offers **Download GE-Proton …**, or **Switch to …** when one is installed). Status lists any
 program that is missing, with the one command that installs them all (**Copy**), and a job that
@@ -77,7 +78,7 @@ fails says what to do about it.
 
 ## The Laurel folder
 
-Settings → Laurel → **Move…** puts it on another drive (a link stays in its place). On an NTFS drive
+Settings → General → **Move…** puts it on another drive (a link stays in its place). On an NTFS drive
 the Wine prefixes stay where they are, since NTFS cannot hold their drive links.
 
 | Path | What |
