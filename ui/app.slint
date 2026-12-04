@@ -6,7 +6,8 @@ export { Theme }
 // kind: 0 toggle, 1 choice, 2 text, 3 button, 4 chip (information only)
 export struct Opt { id: string, label: string, note: string, kind: int, choices: [string], index: int, on: bool, text: string, enabled: bool, action: string, chip: string }
 export struct Group { title: string, note: string, opts: [Opt] }
-export struct Check { key: string, ok: bool, title: string, detail: string, action: string }
+// tip: what the line is about, in plain words (on hover)
+export struct Check { key: string, ok: bool, title: string, detail: string, action: string, tip: string }
 export struct Item { key: string, title: string, detail: string, icon: image, action: string, primary: bool, current: bool }
 export struct SwitchRow { name: string, value: string, doc: string, group: string, note: string, set: bool }
 
@@ -79,6 +80,8 @@ component ItemView inherits Rectangle {
 // A panel that slides over the right of the window.
 component Sheet inherits Rectangle {
     in property <string> title;
+    // under the title, when set: why some buttons are off ("Waiting for: Building")
+    in property <string> note;
     in property <length> panel-width: 620px;
     callback close();
     background: #0006;
@@ -95,6 +98,14 @@ component Sheet inherits Rectangle {
                 IconBtn { icon: @image-url("icons/close.svg"); clicked => { root.close(); } }
             }
             Rectangle { height: 1px; background: Theme.border; }
+            if root.note != "": Rectangle {
+                background: Theme.accent.with-alpha(0.12); height: 30px;
+                HorizontalLayout {
+                    padding-left: 18px; padding-right: 12px; spacing: 8px;
+                    Icon { source: @image-url("icons/history.svg"); tint: Theme.accent; y: (parent.height - self.height) / 2; }
+                    Text { text: root.note; color: Theme.text; font-size: Theme.small; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: 0px; }
+                }
+            }
             Flickable {
                 vertical-stretch: 1;
                 content-height: body.preferred-height;
@@ -143,6 +154,8 @@ export component App inherits Window {
     in property <[string]> presets;
     in-out property <int> preset-index;
     in property <string> status-text: "Ready";
+    // why buttons that start work are off now: a job runs, or the game ("" when neither)
+    in property <string> wait-reason;
     // room for the top bar's words: narrower, its buttons are icons (named when hovered). Set by
     // Laurel from the window's size: bound to root.width here, it was a binding loop with the bar
     in property <bool> wide: true;
@@ -279,14 +292,14 @@ export component App inherits Window {
             // the version, quiet beside the name
             if app-version != "": Text { text: "v" + app-version; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
             Rectangle { width: 6px; }
-            Select { label: "BUILD"; min-width: 140px; preferred-width: 210px; y: (parent.height - self.height) / 2; choices: profiles; index <=> profile-index; enabled: !busy && !playing; chosen(i) => { profile-chosen(i); } }
-            Select { label: "PRESET"; min-width: 140px; preferred-width: 200px; y: (parent.height - self.height) / 2; choices: presets; index <=> preset-index; enabled: !playing; chosen(i) => { preset-chosen(i); } }
+            Select { label: "BUILD"; tip: busy || playing ? wait-reason : "The build Play starts (Builds lists them all)"; min-width: 140px; preferred-width: 210px; y: (parent.height - self.height) / 2; choices: profiles; index <=> profile-index; enabled: !busy && !playing; chosen(i) => { profile-chosen(i); } }
+            Select { label: "PRESET"; tip: playing ? wait-reason : "A saved set of this build's settings (Save as preset, in Settings: Game)"; min-width: 140px; preferred-width: 200px; y: (parent.height - self.height) / 2; choices: presets; index <=> preset-index; enabled: !playing; chosen(i) => { preset-chosen(i); } }
             Rectangle { horizontal-stretch: 1; }
             Chip { y: (parent.height - self.height) / 2; text: status-text; state: status-state; }
-            IconBtn { icon: @image-url("icons/gear.svg"); label: wide ? "Settings" : ""; active: sheet == "settings"; clicked => { sheet = "settings"; opened("settings"); } }
-            IconBtn { icon: @image-url("icons/save.svg"); label: wide ? "Saves" : ""; active: sheet == "saves"; clicked => { sheet = "saves"; opened("saves"); } }
-            IconBtn { icon: @image-url("icons/layers.svg"); label: wide ? "Builds" : ""; active: sheet == "builds"; clicked => { sheet = "builds"; opened("builds"); } }
-            IconBtn { icon: @image-url("icons/terminal.svg"); label: wide ? "Logs" : ""; active: sheet == "logs"; clicked => { sheet = "logs"; opened("logs"); } }
+            IconBtn { icon: @image-url("icons/gear.svg"); label: wide ? "Settings" : ""; tip: "Settings: the game folder, the game's options, the runtime, every switch"; active: sheet == "settings"; clicked => { sheet = "settings"; opened("settings"); } }
+            IconBtn { icon: @image-url("icons/save.svg"); label: wide ? "Saves" : ""; tip: "Saves: back up, import, restore"; active: sheet == "saves"; clicked => { sheet = "saves"; opened("saves"); } }
+            IconBtn { icon: @image-url("icons/layers.svg"); label: wide ? "Builds" : ""; tip: "Builds: add, update and patch the builds of the game"; active: sheet == "builds"; clicked => { sheet = "builds"; opened("builds"); } }
+            IconBtn { icon: @image-url("icons/terminal.svg"); label: wide ? "Logs" : ""; tip: "Logs: what the game and Laurel's jobs printed"; active: sheet == "logs"; clicked => { sheet = "logs"; opened("logs"); } }
         }
 
         // ------------------------------------------------------------------ banner
@@ -316,6 +329,8 @@ export component App inherits Window {
                         y: parent.height - self.height;
                         height: 44px; font-size: 16px;
                         text: show-step ? next-label : play-text; primary: true; enabled: play-enabled;
+                        tip: show-step ? next-note : "Start the game with the launch options below";
+                        off-tip: wait-reason;
                         icon: show-step ? @image-url("icons/build.svg") : @image-url("icons/play.svg"); has-icon: true;
                         clicked => {
                             if !show-step {
@@ -398,7 +413,16 @@ export component App inherits Window {
                         HorizontalLayout {
                             height: 22px;
                             SectionTitle { text: "STATUS"; horizontal-stretch: 1; vertical-alignment: center; }
-                            Btn { ghost: true; height: 22px; font-size: Theme.small; text: "Prepare everything"; enabled: !busy && !playing; clicked => { fix("all"); } }
+                            Btn {
+                                ghost: true; height: 22px; font-size: Theme.small; text: "Prepare everything"; enabled: !busy && !playing; clicked => { fix("all"); }
+                                tip: "Every step left, one after another: downloads and builds included"; off-tip: wait-reason;
+                            }
+                        }
+                        // why the buttons below are off
+                        if wait-reason != "": HorizontalLayout {
+                            spacing: 8px; min-height: 26px;
+                            Icon { source: @image-url("icons/history.svg"); tint: Theme.accent; y: (parent.height - self.height) / 2; }
+                            Text { text: wait-reason; color: Theme.accent; font-size: Theme.small; font-weight: 600; vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1; min-width: 0px; }
                         }
                         if update-note != "": HorizontalLayout {
                             spacing: 8px; min-height: 34px;
@@ -440,11 +464,24 @@ export component App inherits Window {
                                         tint: c.ok ? Theme.good : Theme.warn;
                                         y: (parent.height - self.height) / 2;
                                     }
-                                    Text { text: c.title; color: Theme.text; font-size: Theme.normal; vertical-alignment: center; width: 92px; }
+                                    Rectangle {
+                                        width: 92px;
+                                        Text { x: 0; width: parent.width; height: parent.height; text: c.title; color: Theme.text; font-size: Theme.normal; vertical-alignment: center; }
+                                        if c.tip != "": Tooltip {
+                                            Rectangle {
+                                                background: Theme.base; border-radius: 6px; border-width: 1px; border-color: Theme.border;
+                                                drop-shadow-blur: 8px; drop-shadow-color: #0006;
+                                                HorizontalLayout {
+                                                    padding-left: 9px; padding-right: 9px; padding-top: 5px; padding-bottom: 5px;
+                                                    Text { text: c.tip; color: Theme.text; font-size: Theme.small; }
+                                                }
+                                            }
+                                        }
+                                    }
                                     Text { text: c.detail; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: 0px; }
                                     if c.action != "": Btn {
                                         y: (parent.height - self.height) / 2; height: 24px; font-size: Theme.small;
-                                        text: c.action; primary: !c.ok; ghost: c.ok; enabled: !busy && !playing;
+                                        text: c.action; primary: !c.ok; ghost: c.ok; enabled: !busy && !playing; off-tip: wait-reason;
                                         clicked => { fix(c.key); }
                                     }
                                 }
@@ -472,6 +509,7 @@ export component App inherits Window {
     // ---------------------------------------------------------------------- panels
     if sheet == "settings": Sheet {
         title: "Settings";
+        note: wait-reason;
         panel-width: 700px;
         close => { sheet = ""; }
         HorizontalLayout {
@@ -604,6 +642,7 @@ export component App inherits Window {
 
     if sheet == "saves": Sheet {
         title: "Saves";
+        note: wait-reason;
         close => { sheet = ""; }
         HorizontalLayout {
             spacing: 8px;
@@ -625,6 +664,7 @@ export component App inherits Window {
 
     if sheet == "builds": Sheet {
         title: "Builds";
+        note: wait-reason;
         panel-width: 700px;
         close => { sheet = ""; }
         HorizontalLayout {

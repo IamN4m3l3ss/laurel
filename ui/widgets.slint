@@ -17,6 +17,10 @@ export component Btn inherits Rectangle {
     in property <bool> danger: false;
     in property <bool> enabled: true;
     in property <length> font-size: Theme.normal;
+    // shown on hover: what it does; and, when off, why (falls back to the tip)
+    in property <string> tip;
+    in property <string> off-tip;
+    property <string> tip-now: !enabled && off-tip != "" ? off-tip : tip;
     callback clicked();
     height: 30px;
     min-width: lay.preferred-width;
@@ -44,12 +48,23 @@ export component Btn inherits Rectangle {
         mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
     }
+    if root.tip-now != "": Tooltip {
+        Rectangle {
+            background: Theme.base; border-radius: 6px; border-width: 1px; border-color: Theme.border;
+            drop-shadow-blur: 8px; drop-shadow-color: #0006;
+            HorizontalLayout {
+                padding-left: 9px; padding-right: 9px; padding-top: 5px; padding-bottom: 5px;
+                Text { text: root.tip-now; color: Theme.text; font-size: Theme.small; }
+            }
+        }
+    }
 }
 
 export component IconBtn inherits Rectangle {
     in property <image> icon;
     in property <string> label;
     in property <bool> active: false;
+    in property <string> tip;
     callback clicked();
     height: 32px;
     min-width: row.preferred-width;
@@ -61,6 +76,16 @@ export component IconBtn inherits Rectangle {
         if label != "": Text { text: label; vertical-alignment: center; font-size: Theme.normal; color: active || ta.has-hover ? Theme.text : Theme.muted; font-weight: 600; }
     }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    if root.tip != "": Tooltip {
+        Rectangle {
+            background: Theme.base; border-radius: 6px; border-width: 1px; border-color: Theme.border;
+            drop-shadow-blur: 8px; drop-shadow-color: #0006;
+            HorizontalLayout {
+                padding-left: 9px; padding-right: 9px; padding-top: 5px; padding-bottom: 5px;
+                Text { text: root.tip; color: Theme.text; font-size: Theme.small; }
+            }
+        }
+    }
 }
 
 // A folding section's header: a chevron and its name; open or shut by a click, remembered by Laurel.
@@ -120,6 +145,7 @@ export global UiLog {
 export component Select inherits Rectangle {
     // a caption inside, before the choice ("BUILD xmem"): what the list is, where no label fits
     in property <string> label;
+    in property <string> tip;
     in property <[string]> choices;
     in-out property <int> index;
     in property <bool> enabled: true;
@@ -147,6 +173,16 @@ export component Select inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => { UiLog.event("list opened at \{root.index}: " + (root.index >= 0 && root.index < root.choices.length ? root.choices[root.index] : "")); popup.show(); }
+    }
+    if root.tip != "": Tooltip {
+        Rectangle {
+            background: Theme.base; border-radius: 6px; border-width: 1px; border-color: Theme.border;
+            drop-shadow-blur: 8px; drop-shadow-color: #0006;
+            HorizontalLayout {
+                padding-left: 9px; padding-right: 9px; padding-top: 5px; padding-bottom: 5px;
+                Text { text: root.tip; color: Theme.text; font-size: Theme.small; }
+            }
+        }
     }
     popup := PopupWindow {
         x: 0; y: root.height + 2px;

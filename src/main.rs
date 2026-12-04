@@ -900,6 +900,7 @@ fn refresh_live(app: &App, st: &mut State) {
     let w = app.window();
     app.set_wide(w.size().width as f32 / w.scale_factor().max(0.1) >= 1000.0);
     let playing = st.playing();
+    app.set_wait_reason(ss(wait_reason(st)));
     app.set_playing(playing);
     app.set_busy(st.busy());
     let (text, state) = if st.busy() {
@@ -967,6 +968,35 @@ fn step_facts(l: &Laurel, b: &Build) -> steps::Facts {
     }
 }
 
+/// What a Status line is about, for its hover: the words there are Wine's and Vulkan's.
+fn check_tip(title: &str) -> &'static str {
+    match title {
+        "Runtime" => "xmem's runtime: Wine with a patched graphics driver (RADV) and vkd3d-proton, which turns DirectX 12 into Vulkan",
+        "Wine" => "What runs the Windows game on Linux",
+        "Proton" => "Valve's Wine, as Steam uses it: what runs the Windows game on Linux",
+        "Prefix" => "The Windows folder Wine makes for the game: its own C: drive and settings",
+        "Game" => "Your dump of the game",
+        "Build" => "The program that runs the game, built from its source",
+        "Shaders" => "The game's console shaders, translated once for your card",
+        "Pipelines" => "Made ahead of time, so the game does not stutter making them while you play",
+        "Compiler" => "Microsoft's DirectX shader compiler, which builds on Proton need",
+        _ => "",
+    }
+}
+
+/// Why buttons that start work are off: a job runs (and what waits after it), or the game.
+fn wait_reason(st: &State) -> String {
+    if let Some(j) = &st.job {
+        let more = st.queue.len();
+        let then = if more > 0 { format!(", then {more} more") } else { String::new() };
+        format!("Waiting for: {}{then}. Buttons that start more work come back when it ends.", tasks::title(&j.mode))
+    } else if st.playing() {
+        "The game is running: what would change it comes back when it stops.".into()
+    } else {
+        String::new()
+    }
+}
+
 /// The folding sections, open as they were left (or as they start: `open`).
 fn section_open(l: &Laurel, name: &str, open: bool) -> bool {
     l.cfg.sections.get(name).copied().unwrap_or(open)
@@ -976,7 +1006,7 @@ fn refresh_checks(app: &App, st: &mut State) {
     let Some(b) = st.build() else { return };
     let rows: Vec<Check> = backend::checks(&st.l, &b)
         .into_iter()
-        .map(|c| Check { key: ss(c.key), ok: c.ok, title: ss(c.title), detail: ss(c.detail), action: ss(c.action) })
+        .map(|c| Check { tip: ss(check_tip(&c.title)), key: ss(c.key), ok: c.ok, title: ss(c.title), detail: ss(c.detail), action: ss(c.action) })
         .collect();
     app.set_checks_ok(rows.iter().all(|c| c.ok));
     sync(app.get_checks(), rows, |a, b| a == b, |m| app.set_checks(m));
@@ -3010,7 +3040,7 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
     // laurel --click-test <dir> <width> <height> "<steps>": plays mouse steps on the window without a
-    // display (scroll:x,y,dy · click:x,y · shot:name), saving a picture per shot, and prints what
+    // display (scroll:x,y,dy · click:x,y · move:x,y · wait:ms · shot:name), saving a picture per shot, and prints what
     // Laurel's log got: to reproduce a click that is lost
     if args.get(1).map(String::as_str) == Some("--click-test") {
         use slint::platform::{PointerEventButton, WindowEvent};
@@ -3051,6 +3081,12 @@ fn main() -> Result<(), slint::PlatformError> {
                     win.dispatch_event(WindowEvent::PointerMoved { position });
                     win.dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: dy });
                 }
+                // move:x,y hovers (tooltips); wait:ms lets their delay pass
+                "move" => {
+                    let (x, y, _) = xy(v);
+                    win.dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(x, y) });
+                }
+                "wait" => std::thread::sleep(Duration::from_millis(v.parse().unwrap_or(0))),
                 "shot" => headless::render(&win, w, h, &dir.join(format!("{v}.png")).display().to_string()),
                 _ => {}
             }
