@@ -699,7 +699,7 @@ pub fn command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
     };
     match mode {
         "setup" => Some(Cmd {
-            argv: vec![s("bash"), s("-c"), format!("set -e\n{}\n{}\nexec ./setup.sh", runtime::PREFIX_HOME, runtime::MIGRATE_UM_PATCH)],
+            argv: vec![s("bash"), s("-c"), format!("set -e\n{}\nrestore_exec\n{}\n{}\nexec bash ./setup.sh", runtime::APPLY_PATCH, runtime::PREFIX_HOME, runtime::MIGRATE_UM_PATCH)],
             env: vec![
                 (s("XWIN_ACCEPT_LICENSE"), s("true")),
                 (s("PREFIXES"), runtime::prefixes_dir(l).display().to_string()),
@@ -721,10 +721,11 @@ git reset -q --hard FETCH_HEAD
 shift 2
 for p in "$@"; do apply_patch "$p"; done
 drop_merged_off
+restore_exec
 echo "xmem at $(git log -1 --format='%h %s')"
 {}
 {}
-XWIN_ACCEPT_LICENSE=true ./setup.sh"#,
+XWIN_ACCEPT_LICENSE=true bash ./setup.sh"#,
                     runtime::APPLY_PATCH,
                     runtime::PREFIX_HOME,
                     runtime::MIGRATE_UM_PATCH
@@ -766,7 +767,7 @@ XWIN_ACCEPT_LICENSE=true ./setup.sh"#,
                 .find(|p| p.join("files/lib/wine/x86_64-windows/amdxc64.dll").exists())
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
-            Some(Cmd { argv: script(r#"PROTON="$1" ./setup.sh fsr4 && env -u PROTON ./setup.sh prefix"#, vec![proton]), env: vec![], cwd: x })
+            Some(Cmd { argv: script(&format!("{}\nrestore_exec\nPROTON=\"$1\" bash ./setup.sh fsr4 && env -u PROTON bash ./setup.sh prefix", runtime::APPLY_PATCH), vec![proton]), env: vec![], cwd: x })
         }
         "lsfg" => Some(Cmd {
             argv: vec![lsfg_cli()?.display().to_string(), s("benchmark"), s("-d"), lossless_dll()?.display().to_string(), s("-w"), s("1280"), s("-h"), s("720"), s("-m"), s("2")],
@@ -1278,7 +1279,15 @@ pub fn checks(l: &Laurel, b: &Build) -> Vec<CheckRow> {
         format!("xmem · stock {} (Settings → Runtime)", off.join(", "))
     };
     let stale = built && !runtime_stale(&x).is_empty();
-    out.push(row("runtime", built && !radv_missing && !stale, "Runtime", detail, if !built || stale { "Set up" } else { "" }));
+    out.push(row("runtime", built && !radv_missing && !stale, "Runtime", detail, if !built || stale {
+        "Set up"
+    } else if radv_missing {
+        ""
+    } else {
+        // always a button: a runtime that looks ready can still miss a part a script asks for
+        // (its SDK, vkd3d-proton), and the advice for that sends people here
+        "Set up again"
+    }));
     let conf = run_conf(l);
     if conf.lines().any(|line| line.trim() == "USE_SYSTEM_WINE=1") {
         let ver = system_wine();

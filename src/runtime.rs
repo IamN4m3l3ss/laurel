@@ -400,7 +400,7 @@ source "$1/env.sh"
 export WINEPREFIX="$2"
 mkdir -p "$WINEPREFIX"
 if [ -z "$3" ] && [ ! -f "$1/deps/vkd3d/build/libs/d3d12/d3d12.dll" ]; then
-  echo "the runtime is not set up yet: press Set up in Status first"; exit 1
+  echo "the runtime is not set up yet: press Set up on the Runtime line of Status (main page) first"; exit 1
 fi
 if [ ! -f "$WINEPREFIX/system.reg" ]; then
   echo "creating the prefix $WINEPREFIX"
@@ -671,6 +671,16 @@ exec bash -c "$run" zrox "$1" "$2" "$3" "$4""#
 /// longer applies, GitHub saying it was merged. One that no longer applies otherwise is skipped,
 /// not an error: an update goes on.
 pub const APPLY_PATCH: &str = r#"
+# A patch without git's header (no "index … 100755" line) is written back as 644 when core.fileMode
+# is false, as git sets it on a repo cloned to NTFS under ntfs-3g; on ntfs3, which keeps modes, that
+# left setup.sh unrunnable ("Permission denied"). Files the repo has as executable are made so again.
+restore_exec() {
+  local f
+  git ls-files -s 2>/dev/null | awk -F '\t' '{ split($1, m, " "); if (m[1] == "100755") print $2 }' | while IFS= read -r f; do
+    if [ -f "$f" ] && [ ! -x "$f" ]; then chmod +x "$f" && echo "$f: executable again"; fi
+  done || true
+}
+
 apply_patch() {
   local p=$1 n pr
   n=$(basename "$1")
@@ -678,8 +688,8 @@ apply_patch() {
     case "$n" in pr-*) echo "$n: merged, in the repo now: removed"; rm -f "$p" ;; *) echo "$n: in the repo already" ;; esac
     return 0
   fi
-  if git apply --check -R "$p" 2>/dev/null; then echo "$n: applied already"; return 0; fi
-  if git apply "$p" 2>/dev/null; then echo "applying $n"; return 0; fi
+  if git apply --check -R "$p" 2>/dev/null; then echo "$n: applied already"; restore_exec; return 0; fi
+  if git apply "$p" 2>/dev/null; then echo "applying $n"; restore_exec; return 0; fi
   case "$n" in
     pr-*)
       pr=$(sed -n 's/^Laurel-PR: //p' "$p" | head -1)
@@ -1591,6 +1601,31 @@ mod tests {
         let c = ffx_command(&l);
         assert!(Command::new(&c.argv[0]).args(&c.argv[1..]).status().unwrap().success());
         assert!(ffx_ready(&l));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A patch without git's header, applied where core.fileMode is off (a repo cloned under
+    /// ntfs-3g), comes out 644: apply_patch makes the repo's executables executable again.
+    #[test]
+    fn patched_scripts_stay_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("laurel-exec-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap().status.success());
+        git(&["init", "-q"]);
+        let script = dir.join("setup.sh");
+        std::fs::write(&script, "#!/bin/sh\necho a\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(&["add", "setup.sh"]);
+        git(&["commit", "-qm", "one"]);
+        git(&["config", "core.fileMode", "false"]);
+        let patch = dir.join("fix.patch");
+        std::fs::write(&patch, "--- a/setup.sh\n+++ b/setup.sh\n@@ -1,2 +1,2 @@\n #!/bin/sh\n-echo a\n+echo b\n").unwrap();
+        let o = Command::new("bash").args(["-c", &format!("set -e\n{APPLY_PATCH}\napply_patch \"$1\""), "t", patch.to_str().unwrap()]).current_dir(&dir).env("PATH", "/usr/bin:/bin").output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), "#!/bin/sh\necho b\n");
+        assert_ne!(std::fs::metadata(&script).unwrap().permissions().mode() & 0o111, 0, "setup.sh lost its execute bit");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
