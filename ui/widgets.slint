@@ -63,6 +63,31 @@ export component IconBtn inherits Rectangle {
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
+// A folding section's header: a chevron and its name; open or shut by a click, remembered by Laurel.
+export component Disclosure inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> open;
+    callback toggled(bool);
+    height: 26px;
+    min-width: row.preferred-width;
+    border-radius: 6px;
+    background: ta.has-hover ? Theme.card-hi : transparent;
+    row := HorizontalLayout {
+        padding-left: 2px; padding-right: 8px; spacing: 4px;
+        Icon {
+            // two pictures, not one turned: the software renderer draws a turned icon unturned
+            source: root.open ? @image-url("icons/chevron.svg") : @image-url("icons/chevron-right.svg");
+            tint: ta.has-hover ? Theme.text : Theme.muted;
+            y: (parent.height - self.height) / 2;
+        }
+        Text { text: root.text; color: ta.has-hover ? Theme.text : Theme.muted; font-size: Theme.small; font-weight: 700; letter-spacing: 0.6px; vertical-alignment: center; }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.open = !root.open; UiLog.event((root.open ? "opened " : "folded ") + root.text); root.toggled(root.open); }
+    }
+}
+
 export component Toggle inherits Rectangle {
     in-out property <bool> checked;
     in property <bool> enabled: true;

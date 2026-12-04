@@ -400,7 +400,7 @@ source "$1/env.sh"
 export WINEPREFIX="$2"
 mkdir -p "$WINEPREFIX"
 if [ -z "$3" ] && [ ! -f "$1/deps/vkd3d/build/libs/d3d12/d3d12.dll" ]; then
-  echo "the runtime is not set up yet: press Set up on the Runtime line of Status (main page) first"; exit 1
+  echo "the runtime is not set up yet: press Set up on the Runtime line of Status (main page; under Details if folded) first"; exit 1
 fi
 if [ ! -f "$WINEPREFIX/system.reg" ]; then
   echo "creating the prefix $WINEPREFIX"

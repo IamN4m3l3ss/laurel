@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { Btn, IconBtn, Toggle, Select, Field, Chip, Bar, Card, Row, Icon, UiLog } from "widgets.slint";
+import { Btn, IconBtn, Toggle, Select, Field, Chip, Bar, Card, Row, Icon, UiLog, Disclosure } from "widgets.slint";
 export { UiLog }
 export { Theme }
 
@@ -138,6 +138,14 @@ export component App inherits Window {
     in property <string> update-note;
     in property <bool> update-can;
     in property <bool> restart-ready;
+    // every Status line fine: they fold under Details
+    in property <bool> checks-ok;
+    in-out property <bool> status-open;
+    // the first step left before Play (steps.rs): the main button does it; "" when Play can start
+    in property <string> next-key;
+    in property <string> next-label;
+    in property <string> next-note;
+    property <bool> show-step: next-key != "" && !playing;
     in property <string> fps-big: "—";
     in property <string> fps-detail: "not running";
     in property <[string]> recent;
@@ -219,6 +227,7 @@ export component App inherits Window {
     callback settings-tab-chosen(int);
     callback switch-group(int);
     callback switch-note(string, string);
+    callback section-toggled(string, bool);
 
     VerticalLayout {
         // ------------------------------------------------------------------ top bar
@@ -261,14 +270,25 @@ export component App inherits Window {
                         alignment: end; horizontal-stretch: 1; spacing: 2px;
                         Text { text: game-title; color: Theme.text; font-size: 26px; font-weight: 800; overflow: elide; }
                         Text { text: game-sub; color: Theme.muted.mix(Theme.text, 0.5); font-size: Theme.normal; overflow: elide; }
+                        // before Play: which step this is, and what it does
+                        if show-step: Text { text: next-note; color: Theme.accent; font-size: Theme.small; font-weight: 600; overflow: elide; }
                     }
                     if playing: Btn { y: parent.height - self.height; text: "Stop"; height: 40px; icon: @image-url("icons/stop.svg"); has-icon: true; clicked => { stop(); } }
+                    // Play, or the one step before it: never more than the button says
                     Btn {
                         y: parent.height - self.height;
                         height: 44px; font-size: 16px;
-                        text: play-text; primary: true; enabled: play-enabled;
-                        icon: @image-url("icons/play.svg"); has-icon: true;
-                        clicked => { play(); }
+                        text: show-step ? next-label : play-text; primary: true; enabled: play-enabled;
+                        icon: show-step ? @image-url("icons/build.svg") : @image-url("icons/play.svg"); has-icon: true;
+                        clicked => {
+                            if !show-step {
+                                play();
+                            } else if next-key == "open:builds" {
+                                sheet = "builds"; opened("builds");
+                            } else {
+                                fix(next-key);
+                            }
+                        }
                     }
                 }
                 if progress-visible: HorizontalLayout {
@@ -347,9 +367,17 @@ export component App inherits Window {
                                 }
                             }
                         }
+                        // all fine: one line, the checklist folded under Details (as last left)
+                        if checks-ok: HorizontalLayout {
+                            spacing: 8px; min-height: 32px;
+                            Icon { source: @image-url("icons/check.svg"); tint: Theme.good; y: (parent.height - self.height) / 2; }
+                            Text { text: show-step ? "Set up so far: " + next-label + " is next" : "Ready to play"; color: Theme.text; font-size: Theme.normal; vertical-alignment: center; horizontal-stretch: 1; }
+                            Disclosure { y: (parent.height - self.height) / 2; text: "DETAILS"; open <=> status-open; toggled(v) => { section-toggled("status", v); } }
+                        }
                         Flickable {
                             vertical-stretch: 1; max-height: 100000px;
                             content-height: checklist.preferred-height;
+                            visible: !checks-ok || status-open;
                             checklist := VerticalLayout {
                                 for c in checks: HorizontalLayout {
                                     spacing: 8px; min-height: 32px;

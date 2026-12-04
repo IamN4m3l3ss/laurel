@@ -122,6 +122,8 @@ pub struct Config {
     pub prefix_wine: BTreeMap<String, String>,
     /// Your notes on switches, shared by every build that reads them.
     pub notes: BTreeMap<String, String>,
+    /// Folding sections (Status details, More options, Advanced…) by name: open or not, as last left.
+    pub sections: BTreeMap<String, bool>,
 }
 
 impl Default for Config {
@@ -151,6 +153,7 @@ impl Default for Config {
             patches_off: vec![],
             prefix_wine: BTreeMap::new(),
             notes: BTreeMap::new(),
+            sections: BTreeMap::new(),
         }
     }
 }

@@ -327,7 +327,7 @@ pub fn explain(lines: &[String]) -> Option<String> {
         return Some("No game folder is set. Choose it under Builds → Game folder, then try again.".into());
     }
     if text.contains("the runtime is not set up yet") || text.contains("no sdk: run") || text.contains("not built yet: run") && text.contains("setup.sh") {
-        return Some("The runtime is not fully set up yet. On the main page, the Status panel (right) has a Runtime line: press its Set up (or Set up again) button, then try again.".into());
+        return Some("The runtime is not fully set up yet. On the main page, the Status panel (right) has a Runtime line (under Details when everything looked fine): press its Set up (or Set up again) button, then try again.".into());
     }
     if text.contains("is not the file expected") {
         return Some("A download came out damaged. Try again; if it keeps happening, the file on the server has changed.".into());

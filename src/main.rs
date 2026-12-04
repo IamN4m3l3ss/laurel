@@ -9,6 +9,7 @@ mod advice;
 mod presets;
 mod runtime;
 mod saves;
+mod steps;
 mod selfupdate;
 mod tasks;
 mod theme;
@@ -852,7 +853,7 @@ fn refresh(app: &App, st: &mut State) {
     // banner
     let game = l.game();
     let (gname, _, _) = model::game_info(&game);
-    app.set_game_title(ss(if l.cfg.game_dir.is_empty() { "Choose your game under Builds".to_string() } else { gname }));
+    app.set_game_title(ss(if l.cfg.game_dir.is_empty() { "No game chosen yet".to_string() } else { gname }));
     let nv_proton = runtime::nv_proton(l).and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_else(|| "no Proton".into());
     let wine = if runtime::plain(l) { nv_proton.as_str() } else if !l.xmem().join("run.sh").exists() { "no runtime yet" } else if backend::run_conf(l).lines().any(|x| x.trim() == "USE_SYSTEM_WINE=1") { "System Wine" } else { "Proton" };
     let console = if b.console == "series-s" { "Series S" } else { "Series X" };
@@ -923,13 +924,59 @@ fn refresh_live(app: &App, st: &mut State) {
     }
 }
 
+/// What play() tests before starting, for the steps the main button names (steps.rs).
+fn step_facts(l: &Laurel, b: &Build) -> steps::Facts {
+    let kind = runtime::kind(l, b);
+    let root = runtime::root(l, b);
+    let plain = kind == runtime::Kind::Plain;
+    let ready = plain || backend::built_at(&root);
+    let exe = l.exe(b).exists();
+    let (need, _) = advice::missing(l, b);
+    steps::Facts {
+        proton_way: plain,
+        nvidia: runtime::nvidia(l),
+        packages_missing: !need.is_empty() && (!ready || !exe),
+        game: !l.cfg.game_dir.is_empty(),
+        nvidia_build: runtime::fits(l, b),
+        // as Status has it: proton-cachyos crashed in NVIDIA's shader compiler, so it does not count there
+        proton: runtime::nv_proton(l).is_some_and(|p| !(runtime::nvidia(l) && runtime::cachyos(&p))),
+        compiler: runtime::dxc_ready(l),
+        runtime_got: root.join("run.sh").exists(),
+        runtime_ready: ready,
+        own_exe: b.kind == "exe",
+        cargo: advice::has("cargo"),
+        xwin: advice::has("cargo-xwin"),
+        exe,
+    }
+}
+
+/// The folding sections, open as they were left (or as they start: `open`).
+fn section_open(l: &Laurel, name: &str, open: bool) -> bool {
+    l.cfg.sections.get(name).copied().unwrap_or(open)
+}
+
 fn refresh_checks(app: &App, st: &mut State) {
     let Some(b) = st.build() else { return };
     let rows: Vec<Check> = backend::checks(&st.l, &b)
         .into_iter()
         .map(|c| Check { key: ss(c.key), ok: c.ok, title: ss(c.title), detail: ss(c.detail), action: ss(c.action) })
         .collect();
+    app.set_checks_ok(rows.iter().all(|c| c.ok));
     sync(app.get_checks(), rows, |a, b| a == b, |m| app.set_checks(m));
+    // the main button: the first step left before Play, or Play
+    let plan = steps::plan(&step_facts(&st.l, &b));
+    match steps::next(&plan) {
+        Some((n, of, s)) => {
+            app.set_next_key(ss(s.key));
+            app.set_next_label(ss(s.label));
+            app.set_next_note(ss(format!("Step {n} of {of} · {}", s.hint)));
+        }
+        None => {
+            app.set_next_key(ss(""));
+            app.set_next_label(ss(""));
+            app.set_next_note(ss(""));
+        }
+    }
     // what is not installed: required first (setup and building fail without it), then optional
     let (need, want) = advice::missing(&st.l, &b);
     let note = match (need.is_empty(), want.is_empty()) {
@@ -2058,6 +2105,14 @@ fn wire(app: &App, s: &S) {
             });
         }};
     }
+    {
+        let st = s.borrow();
+        app.set_status_open(section_open(&st.l, "status", false));
+    }
+    cb!(on_section_toggled, |st, _app, name: SharedString, open: bool| {
+        st.l.cfg.sections.insert(name.to_string(), open);
+        st.l.save();
+    });
     cb!(on_profile_chosen, |st, app, i: i32| {
         st.note(&format!("ui: build chosen: {i}"));
         if let Some(id) = st.visible.get(i as usize).cloned() {
