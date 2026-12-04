@@ -32,6 +32,31 @@ component SectionTitle inherits Text {
     color: Theme.muted; font-size: Theme.small; font-weight: 700; letter-spacing: 0.6px;
 }
 
+// Settings' groups: a title, a line, the options.
+component GroupsView inherits VerticalLayout {
+    in property <[Group]> groups;
+    callback toggled(string, bool);
+    callback chosen(string, int);
+    callback text-done(string, string);
+    callback action(string);
+    spacing: 0px;
+    for g in groups: VerticalLayout {
+        spacing: 0px;
+        SectionTitle { text: g.title; height: 26px; vertical-alignment: bottom; }
+        if g.note != "": Text { text: g.note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
+        for o[i] in g.opts: VerticalLayout {
+            if i > 0: Rectangle { height: 1px; background: Theme.border.with-alpha(0.6); }
+            OptView {
+                opt: o;
+                toggled(id, v) => { root.toggled(id, v); }
+                chosen(id, idx) => { root.chosen(id, idx); }
+                text-done(id, t) => { root.text-done(id, t); }
+                action(id) => { root.action(id); }
+            }
+        }
+    }
+}
+
 component ItemView inherits Rectangle {
     in property <Item> item;
     in property <bool> busy: false;
@@ -118,6 +143,9 @@ export component App inherits Window {
     in property <[string]> presets;
     in-out property <int> preset-index;
     in property <string> status-text: "Ready";
+    // room for the top bar's words: narrower, its buttons are icons (named when hovered). Set by
+    // Laurel from the window's size: bound to root.width here, it was a binding loop with the bar
+    in property <bool> wide: true;
     in property <string> status-state;
     // banner
     in property <image> art;
@@ -156,6 +184,8 @@ export component App inherits Window {
     // panels
     in-out property <string> sheet;
     in property <[Group]> groups;
+    in property <[Group]> groups-advanced;
+    in-out property <bool> game-adv-open;
     in property <[SwitchRow]> switches;
     in property <string> switches-note;
     in property <string> extra-env;
@@ -176,7 +206,9 @@ export component App inherits Window {
     in property <bool> build-removable;
     in property <string> remove-confirm;
     in-out property <bool> remove-armed;
-    in property <[Opt]> globals;
+    in property <[Group]> general-groups;
+    in property <[Group]> general-advanced;
+    in-out property <bool> general-adv-open;
     in property <int> log-tab;
     in property <string> game-log;
     in property <string> jobs-log;
@@ -189,7 +221,6 @@ export component App inherits Window {
     in property <bool> b-own-exe;
     in property <[Opt]> build-patches;
     in-out property <int> settings-tab;
-    in property <[Opt]> game-opts;
     in property <string> deps-note;
     in property <string> deps-cmd;
     in property <bool> deps-needed;
@@ -246,14 +277,14 @@ export component App inherits Window {
             // the version, quiet beside the name
             if app-version != "": Text { text: "v" + app-version; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
             Rectangle { width: 6px; }
-            Select { width: 180px; y: (parent.height - self.height) / 2; choices: profiles; index <=> profile-index; enabled: !busy && !playing; chosen(i) => { profile-chosen(i); } }
-            Select { width: 170px; y: (parent.height - self.height) / 2; choices: presets; index <=> preset-index; enabled: !playing; chosen(i) => { preset-chosen(i); } }
+            Select { label: "BUILD"; min-width: 140px; preferred-width: 210px; y: (parent.height - self.height) / 2; choices: profiles; index <=> profile-index; enabled: !busy && !playing; chosen(i) => { profile-chosen(i); } }
+            Select { label: "PRESET"; min-width: 140px; preferred-width: 200px; y: (parent.height - self.height) / 2; choices: presets; index <=> preset-index; enabled: !playing; chosen(i) => { preset-chosen(i); } }
             Rectangle { horizontal-stretch: 1; }
             Chip { y: (parent.height - self.height) / 2; text: status-text; state: status-state; }
-            IconBtn { icon: @image-url("icons/gear.svg"); label: "Settings"; active: sheet == "settings"; clicked => { sheet = "settings"; opened("settings"); } }
-            IconBtn { icon: @image-url("icons/save.svg"); label: "Saves"; active: sheet == "saves"; clicked => { sheet = "saves"; opened("saves"); } }
-            IconBtn { icon: @image-url("icons/layers.svg"); label: "Builds"; active: sheet == "builds"; clicked => { sheet = "builds"; opened("builds"); } }
-            IconBtn { icon: @image-url("icons/terminal.svg"); label: "Logs"; active: sheet == "logs"; clicked => { sheet = "logs"; opened("logs"); } }
+            IconBtn { icon: @image-url("icons/gear.svg"); label: wide ? "Settings" : ""; active: sheet == "settings"; clicked => { sheet = "settings"; opened("settings"); } }
+            IconBtn { icon: @image-url("icons/save.svg"); label: wide ? "Saves" : ""; active: sheet == "saves"; clicked => { sheet = "saves"; opened("saves"); } }
+            IconBtn { icon: @image-url("icons/layers.svg"); label: wide ? "Builds" : ""; active: sheet == "builds"; clicked => { sheet = "builds"; opened("builds"); } }
+            IconBtn { icon: @image-url("icons/terminal.svg"); label: wide ? "Logs" : ""; active: sheet == "logs"; clicked => { sheet = "logs"; opened("logs"); } }
         }
 
         // ------------------------------------------------------------------ banner
@@ -443,10 +474,11 @@ export component App inherits Window {
         close => { sheet = ""; }
         HorizontalLayout {
             spacing: 6px;
+            // the everyday tabs first; the numbers stay as they were (Laurel keeps them in its code)
+            IconBtn { icon: @image-url("icons/gear.svg"); label: "General"; active: settings-tab == 3; clicked => { settings-tab-chosen(3); } }
             IconBtn { icon: @image-url("icons/sliders.svg"); label: "Game"; active: settings-tab == 0; clicked => { settings-tab-chosen(0); } }
-            IconBtn { icon: @image-url("icons/terminal.svg"); label: "Switches"; active: settings-tab == 1; clicked => { settings-tab-chosen(1); } }
             IconBtn { icon: @image-url("icons/chip.svg"); label: "Runtime"; active: settings-tab == 2; clicked => { settings-tab-chosen(2); } }
-            IconBtn { icon: @image-url("icons/gear.svg"); label: "Laurel"; active: settings-tab == 3; clicked => { settings-tab-chosen(3); } }
+            IconBtn { icon: @image-url("icons/terminal.svg"); label: "Switches"; active: settings-tab == 1; clicked => { settings-tab-chosen(1); } }
         }
         // Game and Switches: one search for both (what matches on the other tab is said)
         if settings-tab <= 1: Field {
@@ -465,20 +497,25 @@ export component App inherits Window {
                 Btn { text: "Save as preset"; enabled: preset-name.text != ""; clicked => { preset-save(preset-name.text); preset-name.text = ""; } }
                 Btn { text: "Delete preset"; danger: true; enabled: preset-custom; clicked => { preset-delete(); } }
             }
-            for g in groups: VerticalLayout {
-                spacing: 0px;
-                SectionTitle { text: g.title; height: 26px; vertical-alignment: bottom; }
-                if g.note != "": Text { text: g.note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
-                for o[i] in g.opts: VerticalLayout {
-                    if i > 0: Rectangle { height: 1px; background: Theme.border.with-alpha(0.6); }
-                    OptView {
-                        opt: o;
-                        toggled(id, v) => { opt-toggled(id, v); }
-                        chosen(id, idx) => { opt-chosen(id, idx); }
-                        text-done(id, t) => { opt-text(id, t); }
-                        action(id) => { opt-action(id); }
-                    }
-                }
+            GroupsView {
+                groups: groups;
+                toggled(id, v) => { opt-toggled(id, v); }
+                chosen(id, idx) => { opt-chosen(id, idx); }
+                text-done(id, t) => { opt-text(id, t); }
+                action(id) => { opt-action(id); }
+            }
+            // for trying things, not for playing: folded (open while searching, to show what matched)
+            if groups-advanced.length > 0: VerticalLayout {
+                padding-top: 6px;
+                Disclosure { text: "ADVANCED"; open <=> game-adv-open; toggled(v) => { section-toggled("game-advanced", v); } }
+                if !game-adv-open && search == "": Text { text: "Compatibility and diagnostics: for trying things when something looks wrong"; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
+            }
+            if game-adv-open || search != "": GroupsView {
+                groups: groups-advanced;
+                toggled(id, v) => { opt-toggled(id, v); }
+                chosen(id, idx) => { opt-chosen(id, idx); }
+                text-done(id, t) => { opt-text(id, t); }
+                action(id) => { opt-action(id); }
             }
         }
 
@@ -531,19 +568,27 @@ export component App inherits Window {
             }
         }
 
-        // ---------------------------------------------------------------- Laurel: itself, its folder
+        // ---------------------------------------------------------------- General: the game folder, updates, Laurel itself
         if settings-tab == 3: VerticalLayout {
             spacing: 0px;
-            SectionTitle { text: "LAUREL"; height: 26px; vertical-alignment: bottom; }
-            for o[i] in globals: VerticalLayout {
-                if i > 0: Rectangle { height: 1px; background: Theme.border.with-alpha(0.6); }
-                OptView {
-                    opt: o;
-                    toggled(id, v) => { opt-toggled(id, v); }
-                    chosen(id, idx) => { opt-chosen(id, idx); }
-                    text-done(id, t) => { opt-text(id, t); }
-                    action(id) => { opt-action(id); }
-                }
+            GroupsView {
+                groups: general-groups;
+                toggled(id, v) => { opt-toggled(id, v); }
+                chosen(id, idx) => { opt-chosen(id, idx); }
+                text-done(id, t) => { opt-text(id, t); }
+                action(id) => { opt-action(id); }
+            }
+            VerticalLayout {
+                padding-top: 10px;
+                Disclosure { text: "ADVANCED"; open <=> general-adv-open; toggled(v) => { section-toggled("general-advanced", v); } }
+                if !general-adv-open: Text { text: "MangoHud's mode, and the pipelines of earlier builds"; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
+            }
+            if general-adv-open: GroupsView {
+                groups: general-advanced;
+                toggled(id, v) => { opt-toggled(id, v); }
+                chosen(id, idx) => { opt-chosen(id, idx); }
+                text-done(id, t) => { opt-text(id, t); }
+                action(id) => { opt-action(id); }
             }
             HorizontalLayout {
                 height: 40px;
@@ -629,14 +674,6 @@ export component App inherits Window {
                         if remove-armed { build-remove(); remove-armed = false; } else { remove-armed = true; }
                     }
                 }
-            }
-            SectionTitle { text: "GAME"; height: 26px; vertical-alignment: bottom; }
-            for o in game-opts: OptView {
-                opt: o;
-                toggled(id, v) => { opt-toggled(id, v); }
-                chosen(id, idx) => { opt-chosen(id, idx); }
-                text-done(id, t) => { opt-text(id, t); }
-                action(id) => { opt-action(id); }
             }
         }
         // the selected build's patches: PRs and your own, each on or off

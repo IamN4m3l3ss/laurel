@@ -388,7 +388,7 @@ fn launch_rows(st: &mut State, b: &Build) -> Vec<Opt> {
     // the mod menu: added once (its zip or exe), then on or off
     let mut menu = if runtime::zrox_exe(&st.l).exists() {
         let ver = runtime::zrox_version(&st.l).map(|v| format!(" {v}")).unwrap_or_default();
-        let mut t = opt("r:zrox", &format!("Mod menu (Z-ROX{ver})"), "F4 or RB + D-pad left in game · a newer one: Settings → Laurel".into(), 0);
+        let mut t = opt("r:zrox", &format!("Mod menu (Z-ROX{ver})"), "F4 or RB + D-pad left in game · a newer one: Settings → General".into(), 0);
         t.on = st.l.cfg.zrox;
         t
     } else {
@@ -405,6 +405,9 @@ fn matches(search: &str, parts: &[&str]) -> bool {
     let s = search.trim().to_lowercase();
     s.is_empty() || parts.iter().any(|p| p.to_lowercase().contains(&s))
 }
+
+/// Settings → Game's groups folded under Advanced: for trying things, not for playing.
+const GAME_ADVANCED: &[&str] = &["COMPATIBILITY", "DIAGNOSTICS"];
 
 fn settings_groups(st: &mut State, b: &Build, search: &str) -> Vec<Group> {
     let cat = st.catalog(b);
@@ -894,6 +897,8 @@ fn refresh(app: &App, st: &mut State) {
 
 /// What changes every tick: buttons, status, progress, performance.
 fn refresh_live(app: &App, st: &mut State) {
+    let w = app.window();
+    app.set_wide(w.size().width as f32 / w.scale_factor().max(0.1) >= 1000.0);
     let playing = st.playing();
     app.set_playing(playing);
     app.set_busy(st.busy());
@@ -1037,8 +1042,9 @@ fn refresh_sheet(app: &App, st: &mut State) {
         "settings" => match app.get_settings_tab() {
             0 | 1 => {
                 let search = app.get_search().to_string();
-                let g = settings_groups(st, &b, &search);
+                let (adv, g): (Vec<Group>, Vec<Group>) = settings_groups(st, &b, &search).into_iter().partition(|g| GAME_ADVANCED.contains(&g.title.as_str()));
                 app.set_groups(model(g));
+                app.set_groups_advanced(model(adv));
                 let (sw, note, groups, index) = switch_rows(st, &b, &search);
                 app.set_switches(model(sw));
                 app.set_switches_note(ss(note));
@@ -1221,18 +1227,26 @@ fn refresh_builds(app: &App, st: &mut State) {
         app.set_b_detail(ss(format!("{} · saves in {} · exe {}", match x.kind.as_str() { "xmem" => "the xmem runtime's own build", "exe" => "an exe you build yourself: Laurel only runs it (no build, update or patches)", _ => "a repo, built and run by Laurel" }, l.saves(x).display(), l.exe(x).display())));
         app.set_b_own_exe(x.kind == "exe");
     }
-    // the game folder, where the first start points to (the rest of Laurel's own is in Settings)
-    let game: Vec<Opt> = global_rows(st).into_iter().filter(|o| o.id.starts_with("g:game") || o.id == "g:pickgame").collect();
-    sync(app.get_game_opts(), game, same_opt, |m| app.set_game_opts(m));
     let (pname, prows) = build_patch_rows(st);
     app.set_patches_of(ss(pname));
     app.set_build_patches(model(prows));
 }
 
-/// Settings → Laurel: Laurel's own options and Clean up.
+/// Settings → General's groups: (title, ids), shown; then those under Advanced.
+const GENERAL: &[(&str, &[&str])] = &[("GAME", &["g:game", "g:pickgame", "g:zrox"]), ("UPDATES", &["g:autoupdate", "g:applyupdates", "g:autobuild"]), ("LAUREL'S FOLDER", &["g:home", "g:move"])];
+const GENERAL_ADVANCED: &[(&str, &[&str])] = &[("OVERLAY", &["g:hudapp"]), ("PIPELINES OF EARLIER BUILDS", &["g:keeppipes", "g:prunepipes"])];
+
+fn general_groups(rows: &[Opt], spec: &[(&str, &[&str])]) -> Vec<Group> {
+    spec.iter()
+        .map(|(title, ids)| Group { title: ss(*title), note: ss(""), opts: model(ids.iter().filter_map(|id| rows.iter().find(|o| o.id == *id).cloned()).collect()) })
+        .collect()
+}
+
+/// Settings → General: the game folder, updates, Laurel's folder (then Advanced) and Clean up.
 fn refresh_laurel(app: &App, st: &mut State) {
-    let own: Vec<Opt> = global_rows(st).into_iter().filter(|o| !(o.id.starts_with("g:game") || o.id == "g:pickgame")).collect();
-    sync(app.get_globals(), own, same_opt, |m| app.set_globals(m));
+    let rows = global_rows(st);
+    app.set_general_groups(model(general_groups(&rows, GENERAL)));
+    app.set_general_advanced(model(general_groups(&rows, GENERAL_ADVANCED)));
     let left: Vec<Item> = st
         .leftovers
         .iter()
@@ -1580,7 +1594,7 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
 }
 
 /// Once a build has run (its pipeline folder known), the folders of builds before are removed,
-/// unless kept (Settings → Laurel) or belonging to a build kept for turning a patch back.
+/// unless kept (Settings → General) or belonging to a build kept for turning a patch back.
 fn prune_old(st: &mut State, b: &Build) {
     if !st.l.cfg.keep_old_pipelines && !backend::old_pipelines(&st.l, b).is_empty() {
         st.enqueue("prunepipes", &b.id);
@@ -1618,7 +1632,7 @@ fn play(st: &mut State) {
         return;
     }
     if st.l.cfg.game_dir.is_empty() {
-        st.flash("Choose your game first (Builds → Game folder)", false);
+        st.flash("Choose your game first: Choose game folder, on the main page (or Settings → General)", false);
         return;
     }
     if runtime::nvidia(&st.l) && !runtime::fits(&st.l, &b) {
@@ -2121,6 +2135,8 @@ fn wire(app: &App, s: &S) {
         let st = s.borrow();
         app.set_status_open(section_open(&st.l, "status", false));
         app.set_more_open(section_open(&st.l, "more", false));
+        app.set_game_adv_open(section_open(&st.l, "game-advanced", false));
+        app.set_general_adv_open(section_open(&st.l, "general-advanced", false));
     }
     cb!(on_section_toggled, |st, _app, name: SharedString, open: bool| {
         st.l.cfg.sections.insert(name.to_string(), open);
@@ -3059,7 +3075,7 @@ fn main() -> Result<(), slint::PlatformError> {
         app.set_app_version(ss(selfupdate::current()));
         // "runtime", "switches", "laurel": Settings on that tab
         let sheet = args.get(3).cloned().unwrap_or_default();
-        let tab = ["game", "switches", "runtime", "laurel"].iter().position(|t| *t == sheet);
+        let tab = ["game", "switches", "runtime", "general"].iter().position(|t| *t == sheet).or((sheet == "laurel").then_some(3));
         if let Some(t) = tab {
             app.set_settings_tab(t as i32);
         }
@@ -3168,5 +3184,20 @@ mod tests {
         let ids = |v: &[Opt]| v.iter().map(|o| o.id.to_string()).collect::<Vec<_>>();
         assert_eq!(ids(&first), ["display", "r:controller"]);
         assert_eq!(ids(&more), ["console", "hud", "r:zrox"]);
+    }
+
+    /// Settings → General shows every option of Laurel's own once: none lost in the regrouping.
+    #[test]
+    fn general_has_every_global_once() {
+        let src = include_str!("main.rs");
+        let body = &src[src.find("fn global_rows").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let ids: Vec<&str> = body.match_indices("o(\"g:").map(|(i, _)| body[i + 3..].split('"').next().unwrap()).collect();
+        assert!(ids.len() >= 10, "{ids:?}");
+        let placed: Vec<&str> = GENERAL.iter().chain(GENERAL_ADVANCED).flat_map(|(_, v)| v.iter().copied()).collect();
+        for id in &ids {
+            assert_eq!(placed.iter().filter(|p| *p == id).count(), 1, "{id} is not in Settings → General exactly once");
+        }
+        assert_eq!(placed.len(), ids.len(), "General lists an option global_rows does not make");
     }
 }

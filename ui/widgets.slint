@@ -118,6 +118,8 @@ export global UiLog {
 }
 
 export component Select inherits Rectangle {
+    // a caption inside, before the choice ("BUILD xmem"): what the list is, where no label fits
+    in property <string> label;
     in property <[string]> choices;
     in-out property <int> index;
     in property <bool> enabled: true;
@@ -132,7 +134,8 @@ export component Select inherits Rectangle {
     opacity: enabled ? 1 : 0.5;
     property <bool> popup-open: false;
     HorizontalLayout {
-        padding-left: 10px; padding-right: 6px; spacing: 4px;
+        padding-left: 10px; padding-right: 6px; spacing: 6px;
+        if root.label != "": Text { text: root.label; vertical-alignment: center; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; color: Theme.muted; }
         Text {
             text: root.index >= 0 && root.index < root.choices.length ? root.choices[root.index] : "";
             vertical-alignment: center; overflow: elide; font-size: Theme.normal; color: Theme.text;

@@ -324,7 +324,7 @@ pub fn explain(lines: &[String]) -> Option<String> {
         return Some(format!("Too little free memory ({mib} MiB). Close other programs (browsers, other games), then try again."));
     }
     if text.contains("no game: write GAME=") {
-        return Some("No game folder is set. Choose it under Builds → Game folder, then try again.".into());
+        return Some("No game folder is set. Press Choose game folder on the main page (or set it in Settings → General), then try again.".into());
     }
     if text.contains("the runtime is not set up yet") || text.contains("no sdk: run") || text.contains("not built yet: run") && text.contains("setup.sh") {
         return Some("The runtime is not fully set up yet. On the main page, the Status panel (right) has a Runtime line (under Details when everything looked fine): press its Set up (or Set up again) button, then try again.".into());
