@@ -4,6 +4,7 @@ mod cleanup;
 mod firstrun;
 mod model;
 mod options;
+mod places;
 mod advice;
 mod presets;
 mod runtime;
@@ -378,7 +379,7 @@ fn launch_rows(st: &mut State, b: &Build) -> Vec<Opt> {
     // the mod menu: added once (its zip or exe), then on or off
     let mut menu = if runtime::zrox_exe(&st.l).exists() {
         let ver = runtime::zrox_version(&st.l).map(|v| format!(" {v}")).unwrap_or_default();
-        let mut t = opt("r:zrox", &format!("Mod menu (Z-ROX{ver})"), "F4 or RB + D-pad left in game · a newer one: Settings → General".into(), 0);
+        let mut t = opt("r:zrox", &format!("Mod menu (Z-ROX{ver})"), "F4 or RB + D-pad left in game · a newer one: Settings → Laurel".into(), 0);
         t.on = st.l.cfg.zrox;
         t
     } else {
@@ -497,7 +498,7 @@ fn global_rows(st: &State) -> Vec<Opt> {
     vec![
         o("g:game", "Game folder", "your dump of the game".into(), 5, false, l.cfg.game_dir.clone(), ""),
         o("g:pickgame", "Choose the game folder", String::new(), 3, false, String::new(), "Choose…"),
-        o("g:autoupdate", "Check for updates", "every 30 min: Laurel updates itself; xmem's and repos' are downloaded, built by Update in Builds".to_string(), 0, l.cfg.auto_update, String::new(), ""),
+        o("g:autoupdate", "Check for updates", "every 30 min: Laurel updates itself; xmem's and repos' are downloaded, built by Update in Status".to_string(), 0, l.cfg.auto_update, String::new(), ""),
         o("g:applyupdates", "Build updates by themselves", "off: a repo that takes PRs fast is not rebuilt at every start; on: xmem and repos are updated and built when idle".into(), 0, l.cfg.apply_updates, String::new(), ""),
         o("g:autobuild", "Build new repos", "as soon as they appear in repos/".into(), 0, l.cfg.auto_build, String::new(), ""),
         o("g:hudapp", "MangoHud as gamescope's overlay", "off: in the game (right Shift + F12 works); on: gamescope's mangoapp, may not come back once hidden".into(), 0, l.cfg.hud_mangoapp, String::new(), ""),
@@ -1520,7 +1521,7 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
 }
 
 /// Once a build has run (its pipeline folder known), the folders of builds before are removed,
-/// unless kept (Settings → General) or belonging to a build kept for turning a patch back.
+/// unless kept (Settings → Laurel) or belonging to a build kept for turning a patch back.
 fn prune_old(st: &mut State, b: &Build) {
     if !st.l.cfg.keep_old_pipelines && !backend::old_pipelines(&st.l, b).is_empty() {
         st.enqueue("prunepipes", &b.id);
@@ -1945,7 +1946,7 @@ fn tick(app: &App, st: &mut State) {
                 st.enqueue("selfupdate", "laurel");
             }
             // xmem and repos: downloaded by the check; pulled and built here only when asked for
-            // (else Update in Builds does it)
+            // (else Update in Status does it)
             if st.l.cfg.apply_updates {
                 if ups.contains_key("xmem") && backend::is_git(&st.l) {
                     st.enqueue("update", "xmem");
