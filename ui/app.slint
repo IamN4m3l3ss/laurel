@@ -206,6 +206,8 @@ export component App inherits Window {
     in property <bool> build-removable;
     in property <string> remove-confirm;
     in-out property <bool> remove-armed;
+    in-out property <bool> add-open;
+    in-out property <bool> build-open;
     in property <[Group]> general-groups;
     in property <[Group]> general-advanced;
     in-out property <bool> general-adv-open;
@@ -632,29 +634,51 @@ export component App inherits Window {
         }
         if builds-tab == 0: VerticalLayout {
             spacing: 10px;
-            Text {
-                text: "Three ways to add a build: a repo in the Laurel folder's repos/ (or linked there, or from GitHub below), which Laurel builds and updates; or an .exe you build yourself, which Laurel only runs, with its settings (runtime, Proton, options). Each runs on xmem's runtime, its own, or Proton (Settings → Runtime).";
-                color: Theme.muted; font-size: Theme.small; wrap: word-wrap;
-            }
+            // yours first; a click picks the one the top bar's BUILD plays
             HorizontalLayout {
-                spacing: 8px;
-                Btn { text: "Open repos folder"; clicked => { open-folder("repos"); } }
-                Btn { text: "Link a repo…"; clicked => { item-act("builds", "link"); } }
-                Btn { text: "Add an exe…"; clicked => { item-act("builds", "exe"); } }
-                Btn { text: "Look again"; clicked => { item-act("builds", "rescan"); } }
-            }
-            HorizontalLayout {
-                spacing: 8px;
-                gh := Field { placeholder: "https://github.com/someone/some-fork"; horizontal-stretch: 1; }
-                Btn { text: "Add from GitHub"; primary: true; enabled: gh.text != "" && !busy; clicked => { item-act("github", gh.text); gh.text = ""; } }
+                height: 26px;
+                SectionTitle { text: "YOUR BUILDS · CLICK ONE TO PLAY IT"; vertical-alignment: center; horizontal-stretch: 1; }
+                Btn { ghost: true; height: 24px; y: 1px; font-size: Theme.small; text: "Look again"; clicked => { item-act("builds", "rescan"); } }
             }
             for it[i] in builds: Rectangle {
                 min-height: 40px;
                 ItemView { item: it; busy: busy || playing; act(k) => { item-act("build", k); } }
                 TouchArea { width: parent.width - 120px; x: 0; clicked => { remove-armed = false; build-select(i); } }
             }
-            SectionTitle { text: "SELECTED BUILD"; height: 26px; vertical-alignment: bottom; }
-            Text { text: b-detail; color: Theme.muted; font-size: Theme.small; wrap: char-wrap; min-width: 0px; }
+            // the three ways to add one, each saying what Laurel does with it
+            Disclosure { text: "ADD A BUILD"; open <=> add-open; toggled(v) => { section-toggled("builds-add", v); } }
+            if add-open: VerticalLayout {
+                spacing: 8px; padding-left: 20px;
+                Row {
+                    label: "From GitHub"; note: "Laurel downloads, builds and updates it";
+                    HorizontalLayout {
+                        spacing: 6px; width: 330px;
+                        gh := Field { y: 2px; placeholder: "https://github.com/someone/some-fork"; horizontal-stretch: 1; }
+                        Btn { y: 2px; text: "Add"; primary: true; enabled: gh.text != "" && !busy; clicked => { item-act("github", gh.text); gh.text = ""; } }
+                    }
+                }
+                Row {
+                    label: "A repo on this PC"; note: "Linked into the Laurel folder's repos/ (or put there): built and updated by Laurel";
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Btn { y: 2px; text: "Link a repo…"; clicked => { item-act("builds", "link"); } }
+                        Btn { y: 2px; ghost: true; text: "Open repos/"; clicked => { open-folder("repos"); } }
+                    }
+                }
+                Row {
+                    label: "An exe you build yourself"; note: "Laurel only runs it, with its settings: no building, updates or patches";
+                    Btn { y: 2px; text: "Add an exe…"; clicked => { item-act("builds", "exe"); } }
+                }
+                Text { text: "Each runs on xmem's runtime, its own, or Proton: Settings → Runtime."; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
+            }
+            // the selected one: what it is, always; its fields folded
+            VerticalLayout {
+                spacing: 2px;
+                Disclosure { text: "SELECTED BUILD · " + patches-of; open <=> build-open; toggled(v) => { section-toggled("builds-selected", v); } }
+                Text { text: b-detail; color: Theme.muted; font-size: Theme.small; wrap: char-wrap; min-width: 0px; }
+            }
+            if build-open: VerticalLayout {
+            spacing: 10px;
             Row { label: "Name"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-name; } }
             if !b-own-exe: Row { label: "Source"; note: "The repo folder"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-source; } }
             if b-branches.length > 0: Row {
@@ -674,6 +698,7 @@ export component App inherits Window {
                         if remove-armed { build-remove(); remove-armed = false; } else { remove-armed = true; }
                     }
                 }
+            }
             }
         }
         // the selected build's patches: PRs and your own, each on or off

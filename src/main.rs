@@ -2137,6 +2137,9 @@ fn wire(app: &App, s: &S) {
         app.set_more_open(section_open(&st.l, "more", false));
         app.set_game_adv_open(section_open(&st.l, "game-advanced", false));
         app.set_general_adv_open(section_open(&st.l, "general-advanced", false));
+        // no build but the runtime: how to add one, open
+        app.set_add_open(section_open(&st.l, "builds-add", st.l.cfg.builds.len() <= 1));
+        app.set_build_open(section_open(&st.l, "builds-selected", false));
     }
     cb!(on_section_toggled, |st, _app, name: SharedString, open: bool| {
         st.l.cfg.sections.insert(name.to_string(), open);
