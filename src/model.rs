@@ -445,10 +445,14 @@ pub fn scan_catalog(src: &Path, cache: &Path) -> BTreeMap<String, Switch> {
     #[derive(Serialize, Deserialize)]
     struct Cached {
         stamp: f64,
+        // what the scan finds changed (2: settings in a table, renamed forks): an older scan is redone
+        #[serde(default)]
+        scan: u32,
         vars: BTreeMap<String, Switch>,
     }
+    const SCAN: u32 = 2;
     if let Ok(c) = serde_json::from_str::<Cached>(&read(cache)) {
-        if c.stamp == stamp {
+        if c.stamp == stamp && c.scan == SCAN {
             return c.vars;
         }
     }
@@ -459,6 +463,7 @@ pub fn scan_catalog(src: &Path, cache: &Path) -> BTreeMap<String, Switch> {
     let var_re = regex::Regex::new(&format!(r#"var(?:_os)?\(\s*"({p}[A-Z0-9_]+)"\s*\)(?:[^;\n]{{0,120}}?unwrap_or(?:_else)?\(\s*(?:\|_\|\s*)?"([^"]*)")?"#)).unwrap();
     let mention_re = regex::Regex::new(&format!(r"`?({p}[A-Z0-9_]+)")).unwrap();
     let ours = |n: &str| format!("VICTORY_{}", &n[prefix.len()..]);
+    let table_re = regex::Regex::new(&format!(r#"env:\s*Some\(\s*"({p}[A-Z0-9_]+)"\s*\)"#)).unwrap();
     let mut found: BTreeMap<String, Switch> = BTreeMap::new();
     let mut mentions: BTreeMap<String, String> = BTreeMap::new();
     for f in files {
@@ -491,6 +496,22 @@ pub fn scan_catalog(src: &Path, cache: &Path) -> BTreeMap<String, Switch> {
                     e.2 = group_of(src, &f);
                 }
             }
+            // a setting in a table (larp's settings.rs): what it does is its about: text, above
+            for c in table_re.captures_iter(line) {
+                let about = lines[i.saturating_sub(40)..i]
+                    .iter()
+                    .rev()
+                    .take_while(|l| !l.trim_start().starts_with("Setting {"))
+                    .find_map(|l| l.trim().strip_prefix("about: \"").map(|t| t.trim_end_matches(',').trim_end_matches('"').to_string()))
+                    .unwrap_or_default();
+                let e = found.entry(ours(&c[1])).or_default();
+                if e.0.is_empty() {
+                    e.0 = about;
+                }
+                if e.2.is_empty() {
+                    e.2 = group_of(src, &f);
+                }
+            }
             if line.trim_start().starts_with("//") && line.contains(prefix.as_str()) {
                 for m in mention_re.captures_iter(line) {
                     mentions.entry(ours(&m[1])).or_insert_with(|| line.trim().trim_start_matches(['/', '!', ' ']).to_string());
@@ -508,6 +529,6 @@ pub fn scan_catalog(src: &Path, cache: &Path) -> BTreeMap<String, Switch> {
     if let Some(dir) = cache.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(cache, serde_json::to_string(&Cached { stamp, vars: found.clone() }).unwrap_or_default());
+    let _ = std::fs::write(cache, serde_json::to_string(&Cached { stamp, scan: SCAN, vars: found.clone() }).unwrap_or_default());
     found
 }

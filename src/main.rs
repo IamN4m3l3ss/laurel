@@ -1682,7 +1682,7 @@ fn play(st: &mut State) {
     if kind == runtime::Kind::Plain && !runtime::dxc_ready(&st.l) {
         st.enqueue("dxc", &b.id);
     }
-    if runtime::fsr_fg_on(&b) && !runtime::ffx_ready(&st.l) {
+    if runtime::ffx_wanted(&b) && !runtime::ffx_ready(&st.l) {
         st.enqueue("ffx", &b.id);
     }
     if !st.l.exe(&b).exists() {
@@ -2352,6 +2352,7 @@ fn wire(app: &App, s: &S) {
                     st.edit(|x| {
                         x.values.remove("VICTORY_FSR_FRAMEGEN");
                         x.values.remove("VICTORY_FIDELITYFX_FRAMEGEN");
+                        x.values.remove("VICTORY_FRAME_GENERATION");
                         if v == "fsr" {
                             x.fg = 1;
                             if let Some(s) = switch {

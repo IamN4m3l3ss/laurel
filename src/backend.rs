@@ -646,7 +646,22 @@ fn own_names(l: &Laurel, b: &Build, pairs: Vec<String>) -> Vec<String> {
     if prefix == "VICTORY_" {
         return pairs;
     }
+    let mut pairs = pairs;
+    // larp's upscaler with its render size ("fsr:0.5"): two of its switches
+    if let Some(i) = pairs.iter().position(|kv| kv.starts_with("VICTORY_UPSCALER=") && kv.contains(':')) {
+        let (up, scale) = pairs[i]["VICTORY_UPSCALER=".len()..].split_once(':').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
+        pairs[i] = format!("VICTORY_UPSCALER={up}");
+        pairs.push(format!("VICTORY_UPSCALER_SCALE={scale}"));
+    }
+    // its frame generation is FSR's (the DLSS one is NVIDIA's own)
+    if pairs.iter().any(|kv| kv == "VICTORY_FRAME_GENERATION=1") && !pairs.iter().any(|kv| kv.starts_with("VICTORY_FRAME_GENERATOR=")) {
+        pairs.push("VICTORY_FRAME_GENERATOR=fsr".into());
+    }
     let mut out: Vec<String> = pairs.into_iter().map(|kv| match kv.strip_prefix("VICTORY_") { Some(rest) => format!("{prefix}{rest}"), None => kv }).collect();
+    // AMD's FidelityFX files (loader, upscaler, frame generation): where larp looks for FSR
+    if runtime::ffx_ready(l) {
+        out.insert(0, format!("{prefix}FSR_PATH={}", win(runtime::ffx_dir(l))));
+    }
     if !l.cfg.game_dir.is_empty() {
         out.insert(0, format!("{prefix}GAME_DIR={}", win(Path::new(&l.cfg.game_dir))));
     }
@@ -1868,6 +1883,26 @@ mod renamed_fork_tests {
         assert!(out.contains(&"LARP_CACHE_DIR=C:\\c".to_string()) && out.contains(&"PREFIX=/p".to_string()));
         assert!(out.iter().any(|kv| kv.starts_with("LARP_GAME_DIR=")) && out.iter().any(|kv| kv.starts_with("LARP_DXIL=")));
         assert!(!out.iter().any(|kv| kv.starts_with("VICTORY_")));
+        // settings in a table (larp's settings.rs), with their about: text
+        std::fs::write(src.join("crates/larp-gpu/src/settings.rs"), "    Setting {\n        key: \"upscaler\",\n        about: \"What upscales the picture.\",\n        env: Some(\"LARP_UPSCALER\"),\n    },\n    Setting {\n        about: \"Render size.\",\n        env: Some(\"LARP_UPSCALER_SCALE\"),\n    },\n").unwrap();
+        let cat = model::scan_catalog(&src, &home.join("catalog2.json"));
+        assert_eq!(cat["VICTORY_UPSCALER"].0, "What upscales the picture.");
+        assert_eq!(cat["VICTORY_UPSCALER_SCALE"].0, "Render size.");
+        let larp_up = crate::options::DEFS.iter().find(|d| d.id == "larp-upscaler").unwrap();
+        assert!(crate::options::readable(larp_up, &cat));
+        // xmem reads a VICTORY_UPSCALER of its own (numbers): larp's choice is not offered there
+        let xmem_cat: std::collections::BTreeMap<String, model::Switch> = [("VICTORY_UPSCALER".to_string(), Default::default())].into();
+        assert!(!crate::options::readable(larp_up, &xmem_cat));
+        let res = crate::options::DEFS.iter().find(|d| d.id == "VICTORY_RESOLUTION").unwrap();
+        assert!(!crate::options::readable(res, &Default::default()), "not a guess for a build nothing is known of");
+        // the choice becomes larp's two switches; frame generation is FSR's; FSR's files are named
+        let out = own_names(&l, &b, vec!["VICTORY_UPSCALER=fsr:0.5".into(), "VICTORY_FRAME_GENERATION=1".into()]);
+        for kv in ["LARP_UPSCALER=fsr", "LARP_UPSCALER_SCALE=0.5", "LARP_FRAME_GENERATION=1", "LARP_FRAME_GENERATOR=fsr"] {
+            assert!(out.contains(&kv.to_string()), "{kv} in {out:?}");
+        }
+        let mut fsr = b.clone();
+        fsr.values.insert("VICTORY_UPSCALER".into(), "fsr:0.667".into());
+        assert!(runtime::ffx_wanted(&fsr) && !runtime::ffx_wanted(&b));
         // a build command for its own package; none for the steps it does not have
         let cmd = command(&l, &b, "build").unwrap();
         assert!(cmd.argv.windows(2).any(|w| w == ["-p", "larp"]));

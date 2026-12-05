@@ -483,12 +483,19 @@ pub fn fsr_fg_switch(l: &Laurel, b: &Build, catalog: &std::collections::BTreeMap
     if has_play(&l.source(b)) {
         return None;
     }
-    ["VICTORY_FSR_FRAMEGEN", "VICTORY_FIDELITYFX_FRAMEGEN"].into_iter().find(|s| catalog.contains_key(*s))
+    // larp's: LARP_FRAME_GENERATION=1 (one picture to each frame), its generator FSR (backend::own_names)
+    ["VICTORY_FSR_FRAMEGEN", "VICTORY_FIDELITYFX_FRAMEGEN", "VICTORY_FRAME_GENERATION"].into_iter().find(|s| catalog.contains_key(*s))
 }
 
 /// Whether FSR frame generation is chosen for the build (its switch set).
 pub fn fsr_fg_on(b: &Build) -> bool {
-    ["VICTORY_FSR_FRAMEGEN", "VICTORY_FIDELITYFX_FRAMEGEN"].iter().any(|s| b.values.get(*s).is_some_and(|v| v == "1"))
+    ["VICTORY_FSR_FRAMEGEN", "VICTORY_FIDELITYFX_FRAMEGEN", "VICTORY_FRAME_GENERATION"].iter().any(|s| b.values.get(*s).is_some_and(|v| v == "1"))
+}
+
+/// AMD's FidelityFX files are needed: FSR frame generation, or larp's FSR upscaler (it loads them
+/// from LARP_FSR_PATH; xmem's VICTORY_UPSCALER is a number, never "fsr…").
+pub fn ffx_wanted(b: &Build) -> bool {
+    fsr_fg_on(b) || b.values.get("VICTORY_UPSCALER").is_some_and(|v| v.starts_with("fsr"))
 }
 
 /// AMD's FidelityFX DLLs (loader, frame generation, upscaler) of the SDK release xmem takes FSR 4

@@ -55,9 +55,19 @@ pub const DEFS: &[Def] = &[
     Def { place: MAIN, id: "display", label: "Display", note: "", target: Target::Display, kind: Kind::Choice(&[("Gamescope", Some("gamescope")), ("Borderless", Some("borderless")), ("Window", Some("window"))]) },
     Def { place: MAIN, id: "VICTORY_OUTPUT", label: "Resolution", note: "", target: Target::Var("VICTORY_OUTPUT"),
           kind: Kind::Choice(&[("Default", None), ("1280x720", Some("1280x720")), ("1664x936", Some("1664x936")), ("1920x1080", Some("1920x1080")), ("2560x1440", Some("2560x1440")), ("3840x2160", Some("3840x2160")), ("Native", Some("native"))]) },
+    // larp's (a renamed fork, LARP_RESOLUTION): only for builds that read it (readable)
+    Def { place: MAIN, id: "VICTORY_RESOLUTION", label: "Resolution", note: "", target: Target::Var("VICTORY_RESOLUTION"),
+          kind: Kind::Choice(&[("Default", None), ("1280x720", Some("1280x720")), ("1664x936", Some("1664x936")), ("1920x1080", Some("1920x1080")), ("2560x1440", Some("2560x1440")), ("3840x2160", Some("3840x2160"))]) },
     Def { place: MAIN, id: "VICTORY_FRAME_INTERVAL_MS", label: "Frame cap", note: "", target: Target::Var("VICTORY_FRAME_INTERVAL_MS"),
           kind: Kind::Choice(&[("~100 fps", None), ("60 fps", Some("16.667")), ("40 fps", Some("25")), ("30 fps", Some("33.333")), ("Game's own", Some("title")), ("Unlocked", Some("0"))]) },
+    Def { place: MAIN, id: "VICTORY_FRAME_RATE", label: "Frame cap", note: "", target: Target::Var("VICTORY_FRAME_RATE"),
+          kind: Kind::Choice(&[("Default", None), ("30 fps", Some("30")), ("40 fps", Some("40")), ("60 fps", Some("60"))]) },
     Def { place: MAIN, id: "VICTORY_FSR_4K", label: "Upscaling", note: "", target: Target::Var("VICTORY_FSR_4K"), kind: Kind::Choice(FSR) },
+    // larp's upscaler and its render size in one ("fsr:0.5" → LARP_UPSCALER=fsr, LARP_UPSCALER_SCALE=0.5:
+    // backend::own_names). xmem reads a VICTORY_UPSCALER too, with numbers: shown only where the build
+    // reads larp's UPSCALER_SCALE
+    Def { place: MAIN, id: "larp-upscaler", label: "Upscaling", note: "AMD FSR (FSR 4 where the card has it, else 3.1)", target: Target::Var("VICTORY_UPSCALER"),
+          kind: Kind::Choice(&[("Default", None), ("Off (the game's own)", Some("off")), ("FSR Quality", Some("fsr:0.667")), ("FSR Balanced", Some("fsr:0.58")), ("FSR Performance", Some("fsr:0.5")), ("FSR Ultra performance", Some("fsr:0.333"))]) },
     Def { place: MAIN, id: "fg", label: "Frame generation", note: "", target: Target::Fg, kind: Kind::Choice(FG) },
     Def { place: MAIN, id: "VICTORY_BVH_BUILDER", label: "Ray tracing", note: "", target: Target::Var("VICTORY_BVH_BUILDER"), kind: Kind::Toggle(Some("1"), Some("0")) },
     Def { place: MAIN, id: "hud", label: "MangoHud overlay", note: "", target: Target::Hud,
@@ -167,6 +177,12 @@ pub fn is_on(b: &Build, d: &Def) -> bool {
 
 /// Whether a build's code reads a switch (all of them, when nothing is known of the build).
 pub fn readable(d: &Def, catalog: &BTreeMap<String, crate::model::Switch>) -> bool {
+    // a renamed fork's own options: only where its code reads them (never as a guess)
+    match d.id {
+        "VICTORY_RESOLUTION" | "VICTORY_FRAME_RATE" => return catalog.contains_key(d.id),
+        "larp-upscaler" => return catalog.contains_key("VICTORY_UPSCALER_SCALE"),
+        _ => {}
+    }
     match d.target {
         // "Make pipelines first": xmem reads VICTORY_WARM now (it took Laurel's change in), a fork
         // with Laurel's patch VICTORY_START_WARM
