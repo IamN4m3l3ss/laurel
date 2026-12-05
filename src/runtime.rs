@@ -1225,10 +1225,19 @@ fn steam_root() -> PathBuf {
     [h.join(".local/share/Steam"), h.join(".steam/steam")].into_iter().find(|p| p.exists()).unwrap_or_else(|| h.join(".local/share/Steam"))
 }
 
-/// MiB a run may use: what is free now, less 8 GiB for the rest of the PC (as xmem's run.sh caps it).
-fn memory_cap() -> u64 {
+/// MiB a run may use: what is free now, less what is kept for the rest of the PC (as xmem's run.sh
+/// caps it: 8 GiB, or `keep_free_mib` for a build that keeps the title's memory in RAM).
+fn memory_cap(b: &Build) -> u64 {
     let avail = read("/proc/meminfo").lines().find_map(|l| l.strip_prefix("MemAvailable:").and_then(|v| v.trim().trim_end_matches(" kB").parse::<u64>().ok())).unwrap_or(0) / 1024;
-    avail.saturating_sub(8192).max(2048)
+    avail.saturating_sub(keep_free_mib(b).unwrap_or(8192)).max(2048)
+}
+
+/// MiB kept free for the rest of the PC, when not xmem's 8 GiB: a renamed fork (larp) keeps the
+/// title's 16 GB of console memory in the process's own RAM, which the cap counts (xmem's exe has
+/// it in the card driver's pages, which it does not), and past 8 GiB kept free it reaches the cap
+/// in play and is killed (larp: 16 GB of RAM and 2 GB of swap after 47 min, a 16.5 GB cap).
+pub fn keep_free_mib(b: &Build) -> Option<u64> {
+    (b.kind == "repo" && crate::model::switch_prefix(Path::new(&b.source)) != "VICTORY_").then_some(2048)
 }
 
 /// The plain path's jobs: shaders, warm and play, the build's own commands under Proton.
@@ -1288,7 +1297,7 @@ pub fn nv_command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
     let (victory, other): (Vec<_>, Vec<_>) = vars.into_iter().partition(|(k, _)| k.starts_with("VICTORY_"));
     env.extend(other);
     let dxc = [("VICTORY_DXC".to_string(), win(dxc_dir(l))), ("VICTORY_DXIL".to_string(), win(dxc_dir(l).join("dxil.dll")))];
-    let mut argv = vec!["systemd-run".into(), "--user".into(), "--scope".into(), "--collect".into(), "-q".into(), "-p".into(), format!("MemoryMax={}M", memory_cap()), "-p".into(), "MemorySwapMax=2G".into(), "--".into()];
+    let mut argv = vec!["systemd-run".into(), "--user".into(), "--scope".into(), "--collect".into(), "-q".into(), "-p".into(), format!("MemoryMax={}M", memory_cap(b)), "-p".into(), "MemorySwapMax=2G".into(), "--".into()];
     argv.extend(runner);
     argv.push(exe.display().to_string());
     match mode {
