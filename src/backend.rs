@@ -93,6 +93,10 @@ pub fn book_auto(l: &Laurel, b: &Build) -> bool {
     if b.values.contains_key("VICTORY_PIPELINE_BOOK") {
         return false;
     }
+    // a renamed fork (larp) keeps its own pipeline list and has no book to switch on
+    if b.kind == "repo" && model::switch_prefix(&l.source(b)) != "VICTORY_" {
+        return false;
+    }
     let (_, made, book) = pipelines(l, b);
     book == 0 || made == 0
 }
@@ -1884,6 +1888,7 @@ mod renamed_fork_tests {
         assert_eq!((b.kind.as_str(), b.name.as_str()), ("repo", "larp-amd"));
         assert!(l.exe(&b).ends_with("target/x86_64-pc-windows-msvc/release/larp.exe"));
         assert!(!has_prepare(&l, &b));
+        assert!(!book_auto(&l, &b), "larp has no pipeline book");
 
         let cat = model::scan_catalog(&src, &home.join("catalog.json"));
         let (doc, default, group) = &cat["VICTORY_FRAME_INTERVAL_MS"];
