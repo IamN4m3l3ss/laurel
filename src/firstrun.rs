@@ -13,6 +13,12 @@ const PATCHES: &[(&str, &str)] = &[
     ("typed-uav-faces.patch", include_str!("../assets/patches/xmem/typed-uav-faces.patch")),
 ];
 
+/// Laurel's patches for larp (a renamed fork of VIctory's), for every build of it where they apply.
+const LARP_PATCHES: &[(&str, &str)] = &[
+    // its allocations off Wine's process heap, which only grew (a run killed at 21 GB)
+    ("mimalloc.patch", include_str!("../assets/patches/larp/mimalloc.patch")),
+];
+
 /// The fsr3 patch on where the GPU has no FSR 4 (RDNA 2, other vendors), off on RDNA 3 and 4 where
 /// FSR 4 is used. Set for each runtime and fork that has it, again only when the GPU found changes:
 /// a switch made by hand in Builds → Patches stays.
@@ -125,15 +131,26 @@ fn shared_saves(l: &Laurel) {
 pub fn ship_to_forks(l: &Laurel) {
     for b in l.cfg.builds.iter().filter(|b| b.kind == "repo") {
         let src = l.source(b);
-        if !crate::runtime::has_own(&src) || !src.join(".git").exists() {
+        if !src.join(".git").exists() {
+            continue;
+        }
+        // xmem's patches for a fork with xmem's runtime in it; larp's for larp
+        let mut offered: Vec<(&str, &str)> = vec![];
+        if crate::runtime::has_own(&src) {
+            offered.extend(PATCHES);
+        }
+        if crate::model::app_name(&src) == "larp" {
+            offered.extend(LARP_PATCHES);
+        }
+        if offered.is_empty() {
             continue;
         }
         let dir = l.home.join("patches").join(&b.id);
         let shipped_file = dir.join(".shipped");
         let shipped = read(&shipped_file);
         let mut written = shipped.clone();
-        for (name, text) in PATCHES {
-            if shipped.lines().any(|n| n == *name) {
+        for (name, text) in offered {
+            if shipped.lines().any(|n| n == name) {
                 continue;
             }
             let _ = std::fs::create_dir_all(&dir);
@@ -187,6 +204,15 @@ pub fn git_file_modes(l: &Laurel) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// larp's allocator patch: release builds only (a diagnostics build has its own counting one),
+    /// with its dependency locked.
+    #[test]
+    fn larp_allocator_patch_is_whole() {
+        let (_, text) = LARP_PATCHES.iter().find(|(n, _)| *n == "mimalloc.patch").unwrap();
+        assert!(text.contains("+#[cfg(not(feature = \"diagnostics\"))]\n+#[global_allocator]"));
+        assert!(text.contains("+++ b/Cargo.lock") && text.contains("+name = \"mimalloc\"") && text.contains("+++ b/apps/larp/Cargo.toml"));
+    }
 
     /// The faces fix changes xmem's two vkd3d patch files (vkd3d is rebuilt by Set up again), and
     /// keeps xmem's own changes in them.

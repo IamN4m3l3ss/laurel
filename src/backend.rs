@@ -709,10 +709,6 @@ fn pairs(l: &Laurel, b: &Build) -> Vec<String> {
         p.push(format!("VICTORY_FIDELITYFX_DIR={}", win(runtime::ffx_dir(l))));
     }
     p.push(format!("VICTORY_DATA_DIR={}", win(l.saves(b))));
-    // run.sh's memory cap keeps 8 GiB free unless told: less for a build with the title's memory in RAM
-    if let Some(mib) = runtime::keep_free_mib(b) {
-        p.push(format!("KEEP_FREE={mib}"));
-    }
     p
 }
 
@@ -1906,8 +1902,6 @@ mod renamed_fork_tests {
         assert!(l.exe(&b).ends_with("target/x86_64-pc-windows-msvc/release/larp.exe"));
         assert!(!has_prepare(&l, &b));
         assert!(!book_auto(&l, &b), "larp has no pipeline book");
-        // the title's memory is in its RAM: run.sh keeps 2 GiB free for the rest of the PC, not 8
-        assert!(pairs(&l, &b).contains(&"KEEP_FREE=2048".to_string()));
         // a diag build (the diagnostics feature) is not played: Build makes the release one
         std::fs::write(src.join("Cargo.toml"), "[workspace]\n[profile.diag]\ninherits = \"release\"\n").unwrap();
         let diag = src.join("target/x86_64-pc-windows-msvc/diag/larp.exe");
@@ -1977,8 +1971,6 @@ mod renamed_fork_tests {
         assert!(model::is_repo(&src));
         assert_eq!((model::app_name(&src).as_str(), model::switch_prefix(&src).as_str()), ("victory", "VICTORY_"));
         assert!(model::has_command(&src, "Warm"), "no main.rs to read: assumed there");
-        // xmem's memory model: run.sh's own 8 GiB kept free
-        assert_eq!(runtime::keep_free_mib(&Build { source: src.display().to_string(), ..Default::default() }), None);
         let _ = std::fs::remove_dir_all(&src);
     }
 }
