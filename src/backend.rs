@@ -641,6 +641,14 @@ pub fn has_prepare(l: &Laurel, b: &Build) -> bool {
 /// A renamed fork reads its switches under its own name: VICTORY_X=… becomes LARP_X=…, with what
 /// run.sh sets under VICTORY_ names given too (the game folder, dxil.dll; the cache and data
 /// folders are among the pairs already). run.sh exports every NAME=value it is given.
+/// The same for an environment (the Proton path sets the switches there, not through run.sh).
+pub fn own_env(l: &Laurel, b: &Build, env: Vec<(String, String)>) -> Vec<(String, String)> {
+    own_names(l, b, env.into_iter().map(|(k, v)| format!("{k}={v}")).collect())
+        .into_iter()
+        .filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+        .collect()
+}
+
 fn own_names(l: &Laurel, b: &Build, pairs: Vec<String>) -> Vec<String> {
     let prefix = if b.kind == "repo" { model::switch_prefix(&l.source(b)) } else { "VICTORY_".to_string() };
     if prefix == "VICTORY_" {
@@ -721,6 +729,10 @@ fn fg_pairs(l: &Laurel, b: &Build) -> Vec<String> {
 
 pub fn command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
     let kind = runtime::kind(l, b);
+    // a build without them (larp makes its shaders as the game starts), on any runtime
+    if matches!(mode, "shaders" | "warm") && !has_prepare(l, b) {
+        return None;
+    }
     if kind == runtime::Kind::Plain && matches!(mode, "shaders" | "warm" | "play") {
         return runtime::nv_command(l, b, mode);
     }
@@ -812,8 +824,6 @@ XWIN_ACCEPT_LICENSE=true bash ./setup.sh"#,
             env: vec![],
             cwd: util::home(),
         }),
-        // a build without them (larp makes its shaders as the game starts)
-        "shaders" | "warm" if !has_prepare(l, b) => None,
         "shaders" | "warm" => {
             let mut argv = vec![x.join("run.sh").display().to_string(), s(mode)];
             argv.extend(own_names(l, b, pairs(l, b)));
@@ -1903,6 +1913,10 @@ mod renamed_fork_tests {
         let mut fsr = b.clone();
         fsr.values.insert("VICTORY_UPSCALER".into(), "fsr:0.667".into());
         assert!(runtime::ffx_wanted(&fsr) && !runtime::ffx_wanted(&b));
+        // on Proton too: the environment it is started with has larp's names
+        let env = own_env(&l, &fsr, vec![("VICTORY_UPSCALER".into(), "fsr:0.667".into()), ("WINEPREFIX".into(), "/p".into())]);
+        assert!(env.contains(&("LARP_UPSCALER".into(), "fsr".into())) && env.contains(&("LARP_UPSCALER_SCALE".into(), "0.667".into())));
+        assert!(env.contains(&("WINEPREFIX".into(), "/p".into())) && !env.iter().any(|(k, _)| k.starts_with("VICTORY_")));
         // a build command for its own package; none for the steps it does not have
         let cmd = command(&l, &b, "build").unwrap();
         assert!(cmd.argv.windows(2).any(|w| w == ["-p", "larp"]));

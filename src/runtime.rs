@@ -1333,6 +1333,8 @@ pub fn nv_command(l: &Laurel, b: &Build, mode: &str) -> Option<Cmd> {
         }
         _ => return None,
     }
+    // a renamed fork (larp) reads them as LARP_*
+    let env = crate::backend::own_env(l, b, env);
     Some(Cmd { argv, env, cwd: state })
 }
 
