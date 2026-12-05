@@ -795,11 +795,9 @@ XWIN_ACCEPT_LICENSE=true bash ./setup.sh"#,
         "build" => {
             let src = l.source(b);
             let mut argv: Vec<String> = ["cargo", "xwin", "build", "--locked", "-p", &model::app_name(&src), "--target", "x86_64-pc-windows-msvc"].map(String::from).to_vec();
-            if model::has_diag(&src) {
-                argv.extend(["--profile", "diag", "--features", "diagnostics"].map(String::from));
-            } else {
-                argv.push(s("--release"));
-            }
+            // the release build: a fork's diag profile is its development build (the
+            // diagnostics feature's checks and logs), much slower in play
+            argv.push(s("--release"));
             let xwin_cache = std::env::var_os("XWIN_CACHE_DIR").map(PathBuf::from).unwrap_or_else(|| l.home.join(".xwin-cache"));
             Some(Cmd {
                 argv,
@@ -1889,6 +1887,14 @@ mod renamed_fork_tests {
         assert!(l.exe(&b).ends_with("target/x86_64-pc-windows-msvc/release/larp.exe"));
         assert!(!has_prepare(&l, &b));
         assert!(!book_auto(&l, &b), "larp has no pipeline book");
+        // a diag build (the diagnostics feature) is not played: Build makes the release one
+        std::fs::write(src.join("Cargo.toml"), "[workspace]\n[profile.diag]\ninherits = \"release\"\n").unwrap();
+        let diag = src.join("target/x86_64-pc-windows-msvc/diag/larp.exe");
+        std::fs::create_dir_all(diag.parent().unwrap()).unwrap();
+        std::fs::write(&diag, "").unwrap();
+        assert!(l.exe(&b).ends_with("release/larp.exe"));
+        let argv = command(&l, &b, "build").map(|c| c.argv).unwrap_or_default();
+        assert!(argv.contains(&"--release".to_string()) && !argv.iter().any(|a| a == "diagnostics"), "{argv:?}");
 
         let cat = model::scan_catalog(&src, &home.join("catalog.json"));
         let (doc, default, group) = &cat["VICTORY_FRAME_INTERVAL_MS"];

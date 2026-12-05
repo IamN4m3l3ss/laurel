@@ -264,7 +264,10 @@ impl Laurel {
         }
         let src = self.source(b);
         let bin = bin_name(&src);
-        let profiles = if b.kind == "xmem" { vec!["release", "diag"] } else if has_diag(&src) { vec!["diag", "release"] } else { vec!["release", "diag"] };
+        // a fork's is its release build: its diag build carries the diagnostics feature, a
+        // development build (its checks and logs cost frames), and one built by Laurel before
+        // is not taken for it, so Build is asked for again
+        let profiles = if b.kind == "xmem" { vec!["release", "diag"] } else { vec!["release"] };
         for p in &profiles {
             let f = src.join("target/x86_64-pc-windows-msvc").join(p).join(format!("{bin}.exe"));
             if f.exists() {
@@ -376,10 +379,6 @@ pub fn bin_name(src: &Path) -> String {
         }
     }
     app
-}
-
-pub fn has_diag(src: &Path) -> bool {
-    read(src.join("Cargo.toml")).contains("[profile.diag]")
 }
 
 
