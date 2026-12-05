@@ -426,8 +426,30 @@ fn settings_groups(st: &mut State, b: &Build, search: &str) -> Vec<Group> {
 
 /// The switch manager: every switch the build's code reads (with the comment above where it reads
 /// it) and the runtime's variables, by area, with your notes. Shows what you set, all, or one area.
+/// The start of the build's own switch names: VICTORY_, or a renamed fork's (LARP_).
+fn build_prefix(l: &Laurel, b: &Build) -> String {
+    if b.kind == "repo" { model::switch_prefix(&l.source(b)) } else { "VICTORY_".into() }
+}
+
+/// A switch as the build calls it (Laurel keeps a renamed fork's under VICTORY_, its options' names).
+fn shown_name(prefix: &str, k: &str) -> String {
+    match k.strip_prefix("VICTORY_") {
+        Some(rest) if prefix != "VICTORY_" => format!("{prefix}{rest}"),
+        _ => k.to_string(),
+    }
+}
+
+/// Back from the build's name to the one Laurel keeps it under.
+fn stored_name(prefix: &str, name: &str) -> String {
+    match name.strip_prefix(prefix) {
+        Some(rest) if prefix != "VICTORY_" => format!("VICTORY_{rest}"),
+        _ => name.to_string(),
+    }
+}
+
 fn switch_rows(st: &mut State, b: &Build, search: &str) -> (Vec<SwitchRow>, String, Vec<SharedString>, i32) {
     let cat = st.catalog(b);
+    let prefix = build_prefix(&st.l, b);
     // those with a place of their own (main screen, Settings groups) are not listed twice
     let placed: Vec<&str> = DEFS.iter().filter_map(|d| if let Target::Var(v) = d.target { Some(v) } else { None }).collect();
     let mut all: Vec<(String, String, String, String)> = cat
@@ -457,12 +479,12 @@ fn switch_rows(st: &mut State, b: &Build, search: &str) -> (Vec<SwitchRow>, Stri
             "*" => true,
             sel => area(g) == sel,
         })
-        .filter(|(k, doc, _, g)| matches(search, &[k, doc, g, notes.get(k).map(String::as_str).unwrap_or("")]))
+        .filter(|(k, doc, _, g)| matches(search, &[k, &shown_name(&prefix, k), doc, g, notes.get(k).map(String::as_str).unwrap_or("")]))
         .take(150)
         .map(|(k, doc, def, g)| {
             let doc = if doc.len() > 260 { format!("{}…", &doc[..doc.char_indices().nth(260).map(|(i, _)| i).unwrap_or(doc.len())]) } else { doc.clone() };
             SwitchRow {
-                name: ss(k),
+                name: ss(shown_name(&prefix, k)),
                 value: ss(b.values.get(k).cloned().unwrap_or_default()),
                 doc: ss(if def.is_empty() { doc } else if doc.is_empty() { format!("default {def}") } else { format!("{doc} · default {def}") }),
                 group: ss(g),
@@ -2566,6 +2588,10 @@ fn wire(app: &App, s: &S) {
         refresh_sheet(&app, st);
     });
     cb!(on_switch_edited, |st, app, name: SharedString, v: SharedString| {
+        let name: SharedString = match st.build() {
+            Some(b) => ss(stored_name(&build_prefix(&st.l, &b), &name)),
+            None => name,
+        };
         st.edit(|b| {
             if v.trim().is_empty() {
                 b.values.remove(name.as_str());
@@ -2584,6 +2610,10 @@ fn wire(app: &App, s: &S) {
         refresh_sheet(&app, st);
     });
     cb!(on_switch_note, |st, app, name: SharedString, note: SharedString| {
+        let name: SharedString = match st.build() {
+            Some(b) => ss(stored_name(&build_prefix(&st.l, &b), &name)),
+            None => name,
+        };
         if note.trim().is_empty() {
             st.l.cfg.notes.remove(name.as_str());
         } else {
@@ -3204,6 +3234,17 @@ fn main() -> Result<(), slint::PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A renamed fork's switches are shown and taken under its own names, kept under Laurel's.
+    #[test]
+    fn switch_names_follow_the_fork() {
+        assert_eq!(shown_name("LARP_", "VICTORY_LOG"), "LARP_LOG");
+        assert_eq!(stored_name("LARP_", "LARP_LOG"), "VICTORY_LOG");
+        assert_eq!(shown_name("LARP_", "WINEDEBUG"), "WINEDEBUG");
+        assert_eq!(stored_name("LARP_", "WINEDEBUG"), "WINEDEBUG");
+        assert_eq!(shown_name("VICTORY_", "VICTORY_LOG"), "VICTORY_LOG");
+        assert_eq!(stored_name("VICTORY_", "VICTORY_LOG"), "VICTORY_LOG");
+    }
 
     /// Settings → General shows every option of Laurel's own once: none lost in the regrouping.
     #[test]
