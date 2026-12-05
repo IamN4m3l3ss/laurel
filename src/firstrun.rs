@@ -9,6 +9,8 @@ const PATCHES: &[(&str, &str)] = &[
     ("warm-all.patch", include_str!("../assets/patches/xmem/warm-all.patch")),
     ("mingw11.patch", include_str!("../assets/patches/xmem/mingw11.patch")),
     ("fsr3.patch", include_str!("../assets/patches/xmem/fsr3.patch")),
+    // faces in cutscenes: dxil-spirv's typed-buffer reads across a workgroup barrier (larp's Linux work)
+    ("typed-uav-faces.patch", include_str!("../assets/patches/xmem/typed-uav-faces.patch")),
 ];
 
 /// The fsr3 patch on where the GPU has no FSR 4 (RDNA 2, other vendors), off on RDNA 3 and 4 where
@@ -185,6 +187,17 @@ pub fn git_file_modes(l: &Laurel) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The faces fix changes xmem's two vkd3d patch files (vkd3d is rebuilt by Set up again), and
+    /// keeps xmem's own changes in them.
+    #[test]
+    fn faces_patch_is_whole() {
+        let (_, text) = PATCHES.iter().find(|(n, _)| *n == "typed-uav-faces.patch").unwrap();
+        assert!(text.contains("+++ b/patches/vkd3d.dxil-spirv.patch") && text.contains("+++ b/patches/vkd3d.patch"));
+        assert!(text.contains("++\t\t\t     annotation->resource_kind == DXIL::ResourceKind::TypedBuffer))"));
+        assert!(text.contains("0x54425546u"));
+        assert!(!text.lines().any(|l| l.starts_with("index ") && l.ends_with("100755")), "xmem has them as 644");
+    }
 
     /// fsr3 is switched by the GPU found, once per GPU: a hand switch stays until the GPU changes.
     #[test]
