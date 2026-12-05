@@ -498,7 +498,9 @@ pub fn is_git(l: &Laurel) -> bool {
 }
 
 /// Commits on GitHub's main that the runtime does not have: (count, newest subjects). Fetches.
-pub fn check_update(xmem: &Path) -> Option<(usize, Vec<String>)> {
+/// xmem's new commits: their count, the first subjects, and whether they change its runtime
+/// (patches, run.sh, setup) rather than only its own exe.
+pub fn check_update(xmem: &Path) -> Option<(usize, Vec<String>, bool)> {
     if !xmem.join(".git").exists() {
         return None;
     }
@@ -514,7 +516,14 @@ pub fn check_update(xmem: &Path) -> Option<(usize, Vec<String>)> {
     }
     let out = Command::new("git").arg("-C").arg(xmem).args(["log", "--format=%s", "HEAD..FETCH_HEAD"]).output().ok()?;
     let subjects: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect();
-    Some((subjects.len(), subjects.into_iter().take(3).collect()))
+    let files = Command::new("git").arg("-C").arg(xmem).args(["diff", "--name-only", "HEAD", "FETCH_HEAD"]).output().ok();
+    let files = files.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    Some((subjects.len(), subjects.into_iter().take(3).collect(), files.lines().any(runtime_file)))
+}
+
+/// A file of xmem's runtime (what other builds run on), not of its own exe.
+pub fn runtime_file(path: &str) -> bool {
+    ["patches/", "tools/"].iter().any(|d| path.starts_with(d)) || ["run.sh", "setup.sh", "env.sh", "run.conf.default"].contains(&path)
 }
 
 /// A repo's branches on its remote (as last fetched) and the one checked out.
@@ -795,9 +804,13 @@ XWIN_ACCEPT_LICENSE=true bash ./setup.sh"#,
         "build" => {
             let src = l.source(b);
             let mut argv: Vec<String> = ["cargo", "xwin", "build", "--locked", "-p", &model::app_name(&src), "--target", "x86_64-pc-windows-msvc"].map(String::from).to_vec();
-            // the release build: a fork's diag profile is its development build (the
-            // diagnostics feature's checks and logs), much slower in play
-            argv.push(s("--release"));
+            // release, unless the development build is chosen: the diag profile with the
+            // diagnostics feature's checks and logs (for bug reports; much slower in play)
+            if b.diag && model::has_diag(&src) {
+                argv.extend(["--profile", "diag", "--features", "diagnostics"].map(String::from));
+            } else {
+                argv.push(s("--release"));
+            }
             let xwin_cache = std::env::var_os("XWIN_CACHE_DIR").map(PathBuf::from).unwrap_or_else(|| l.home.join(".xwin-cache"));
             Some(Cmd {
                 argv,
@@ -1529,7 +1542,9 @@ mod branch_tests {
         std::fs::write(work.join("a"), "3").unwrap();
         git(&work, &["commit", "-qam", "three"]);
         git(&work, &["push", "-q", origin.to_str().unwrap(), "feature"]);
-        assert_eq!(check_update(&clone).map(|u| u.0), Some(1), "one new commit on feature");
+        assert_eq!(check_update(&clone).map(|u| (u.0, u.2)), Some((1, false)), "one new commit on feature, not of the runtime");
+        assert!(runtime_file("patches/vkd3d.patch") && runtime_file("run.sh") && runtime_file("tools/play-wine.sh"));
+        assert!(!runtime_file("crates/victory-gpu/src/um.rs") && !runtime_file("build.sh") && !runtime_file("README.md"));
         // local changes: no switch, and they stay
         std::fs::write(clone.join("a"), "mine").unwrap();
         let o = run(branch_command(&clone, "main"));
@@ -1895,6 +1910,11 @@ mod renamed_fork_tests {
         assert!(l.exe(&b).ends_with("release/larp.exe"));
         let argv = command(&l, &b, "build").map(|c| c.argv).unwrap_or_default();
         assert!(argv.contains(&"--release".to_string()) && !argv.iter().any(|a| a == "diagnostics"), "{argv:?}");
+        // unless the development build is chosen for it
+        let dev = Build { diag: true, ..b.clone() };
+        assert!(l.exe(&dev).ends_with("diag/larp.exe"));
+        let argv = command(&l, &dev, "build").map(|c| c.argv).unwrap_or_default();
+        assert!(argv.windows(2).any(|w| w == ["--profile", "diag"]) && argv.contains(&"diagnostics".to_string()), "{argv:?}");
 
         let cat = model::scan_catalog(&src, &home.join("catalog.json"));
         let (doc, default, group) = &cat["VICTORY_FRAME_INTERVAL_MS"];

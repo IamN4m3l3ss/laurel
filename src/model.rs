@@ -47,6 +47,9 @@ pub struct Build {
     pub extra: String,
     pub preset: String,
     pub preset_sig: String,
+    /// A repo with a diag profile built as that (its diagnostics feature: checks and logs for bug
+    /// reports, slower in play) instead of release.
+    pub diag: bool,
 }
 
 impl Default for Build {
@@ -71,6 +74,7 @@ impl Default for Build {
             extra: String::new(),
             preset: String::new(),
             preset_sig: String::new(),
+            diag: false,
         }
     }
 }
@@ -264,10 +268,10 @@ impl Laurel {
         }
         let src = self.source(b);
         let bin = bin_name(&src);
-        // a fork's is its release build: its diag build carries the diagnostics feature, a
-        // development build (its checks and logs cost frames), and one built by Laurel before
-        // is not taken for it, so Build is asked for again
-        let profiles = if b.kind == "xmem" { vec!["release", "diag"] } else { vec!["release"] };
+        // a repo's is its release build, or its diag build when chosen (the diagnostics feature, a
+        // development build: its checks and logs cost frames): only the one chosen is played, so
+        // switching asks for Build when that one is not there
+        let profiles = if b.kind == "xmem" { vec!["release", "diag"] } else if b.diag && has_diag(&src) { vec!["diag"] } else { vec!["release"] };
         for p in &profiles {
             let f = src.join("target/x86_64-pc-windows-msvc").join(p).join(format!("{bin}.exe"));
             if f.exists() {
@@ -381,6 +385,11 @@ pub fn bin_name(src: &Path) -> String {
     app
 }
 
+
+/// The repo has a diag profile (a development build with its diagnostics feature).
+pub fn has_diag(src: &Path) -> bool {
+    read(src.join("Cargo.toml")).contains("[profile.diag]")
+}
 
 /// (display name, executable, title id) from a dump's MicrosoftGame.Config.
 pub fn game_info(game: &Path) -> (String, String, String) {

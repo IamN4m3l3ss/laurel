@@ -1043,7 +1043,8 @@ fn refresh_checks(app: &App, st: &mut State) {
     app.set_deps_note(ss(note));
     app.set_deps_cmd(ss(&st.deps_cmd));
     app.set_deps_needed(!need.is_empty());
-    let ups = st.updates.lock().unwrap().clone();
+    let ups = relevant_updates(st);
+    let on_runtime = st.l.current().is_some_and(|b| b.kind != "xmem");
     let mut parts = vec![];
     if let Some(v) = &st.restart_ready {
         parts.push(format!("{v}: restart to use it"));
@@ -1051,9 +1052,12 @@ fn refresh_checks(app: &App, st: &mut State) {
         parts.push(s.first().cloned().unwrap_or_default());
     }
     if let Some((n, subj)) = ups.get("xmem") {
-        parts.push(format!("xmem: {n} new ({})", subj.first().cloned().unwrap_or_default()));
+        // another build on xmem's runtime: what it gets is the runtime's change
+        let what = if on_runtime { "xmem's runtime" } else { "xmem" };
+        parts.push(format!("{what}: {n} new ({})", subj.first().cloned().unwrap_or_default()));
     }
-    for x in &st.l.cfg.builds {
+    // xmem's own build is named above
+    for x in st.l.cfg.builds.iter().filter(|x| x.kind == "repo") {
         if let Some((n, _)) = ups.get(&x.id) {
             parts.push(format!("{}: {n} new", x.name));
         }
@@ -1262,6 +1266,8 @@ fn refresh_builds(app: &App, st: &mut State) {
         app.set_remove_confirm(ss(if cloned { "Click again: remove and delete the clone" } else { "Click again to remove" }));
         app.set_b_detail(ss(format!("{} · saves in {} · exe {}", match x.kind.as_str() { "xmem" => "the xmem runtime's own build", "exe" => "an exe you build yourself: Laurel only runs it (no build, update or patches)", _ => "a repo, built and run by Laurel" }, l.saves(x).display(), l.exe(x).display())));
         app.set_b_own_exe(x.kind == "exe");
+        app.set_b_has_diag(x.kind == "repo" && model::has_diag(&l.source(x)));
+        app.set_b_diag(x.diag);
     }
     let (pname, prows) = build_patch_rows(st);
     app.set_patches_of(ss(pname));
@@ -1601,6 +1607,9 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
             }
             "update" | "pull" => {
                 st.updates.lock().unwrap().remove(if mode == "update" { "xmem" } else { &id });
+                if mode == "update" {
+                    st.updates.lock().unwrap().remove(XMEM_RUNTIME);
+                }
                 st.catalogs.clear();
             }
             "warm" => {
@@ -1763,6 +1772,24 @@ fn find_leftovers(st: &mut State) {
     });
 }
 
+/// In the updates found: xmem's new commits change its runtime (not only its exe).
+const XMEM_RUNTIME: &str = "xmem:runtime";
+
+/// The updates that matter to the selected build: Laurel's, its own repo's, and xmem's when it is
+/// xmem's build or runs on xmem's runtime and the new commits change that runtime.
+fn relevant_updates(st: &State) -> HashMap<String, (usize, Vec<String>)> {
+    let ups = st.updates.lock().unwrap().clone();
+    let cur = st.l.current().cloned();
+    let xmem = match &cur {
+        None => true,
+        Some(b) if b.kind == "xmem" => true,
+        Some(b) => runtime::kind(&st.l, b) == runtime::Kind::Xmem && ups.contains_key(XMEM_RUNTIME),
+    };
+    ups.into_iter()
+        .filter(|(k, _)| k == "laurel" || (k == "xmem" && xmem) || cur.as_ref().is_some_and(|b| b.kind == "repo" && *k == b.id))
+        .collect()
+}
+
 fn check_updates(st: &mut State) {
     st.last_update_check = Some(Instant::now());
     let ups = st.updates.clone();
@@ -1779,9 +1806,11 @@ fn check_updates(st: &mut State) {
                 ups.lock().unwrap().remove("laurel");
             }
         }
-        if let Some((n, s)) = backend::check_update(&x) {
+        if let Some((n, s, rt)) = backend::check_update(&x) {
             let mut g = ups.lock().unwrap();
             if n > 0 { g.insert("xmem".into(), (n, s)); } else { g.remove("xmem"); }
+            // marks that the new commits change the runtime other builds run on
+            if n > 0 && rt { g.insert(XMEM_RUNTIME.into(), (n, vec![])); } else { g.remove(XMEM_RUNTIME); }
         }
         for (id, p) in repos {
             let ok = std::process::Command::new("git").arg("-C").arg(&p).args(["fetch", "-q"]).status().is_ok_and(|s| s.success());
@@ -2538,18 +2567,21 @@ fn wire(app: &App, s: &S) {
             }
             "restart" => selfupdate::restart(),
             "update" => {
-                let ups = st.updates.lock().unwrap().clone();
+                // what Status offered: the selected build's (others keep theirs for when selected)
+                let ups = relevant_updates(st);
                 if ups.contains_key("laurel") && st.restart_ready.is_none() {
                     st.enqueue("selfupdate", "laurel");
                 }
                 if !backend::is_git(&st.l) || ups.contains_key("xmem") {
                     st.enqueue("update", "xmem");
                 }
-                for b in st.l.cfg.builds.iter().filter(|b| ups.contains_key(&b.id)) {
+                for b in st.l.cfg.builds.iter().filter(|b| b.kind == "repo" && ups.contains_key(&b.id)) {
                     st.queue.push_back(("pull".into(), b.id.clone()));
                     st.queue.push_back(("build".into(), b.id.clone()));
                 }
-                st.updates.lock().unwrap().retain(|k, _| k == "laurel");
+                // handled: what was offered (and xmem's runtime mark with xmem); Laurel's stays
+                let handled = |k: &str| ups.contains_key(k) || (k == XMEM_RUNTIME && ups.contains_key("xmem"));
+                st.updates.lock().unwrap().retain(|k, _| k == "laurel" || !handled(k));
             }
             "runtime" if !runtime::rt(&st.l).join("run.sh").exists() => st.enqueue("getxmem", "xmem"),
             "runtime" | "wine" => st.enqueue("setup", &cur),
@@ -2781,6 +2813,20 @@ fn wire(app: &App, s: &S) {
                 st.enqueue("build", &b.id);
                 start_next(st);
                 st.flash(&format!("{}: switching to {branch}, then building", b.name), true);
+            }
+        }
+        refresh(&app, st);
+    });
+    // the development build or the release one: built when the one chosen is not there yet
+    cb!(on_build_diag, |st, app, v: bool| {
+        if let Some(x) = st.l.cfg.builds.get_mut(st.sel) {
+            x.diag = v;
+            let b = x.clone();
+            st.l.save();
+            if !st.l.exe(&b).exists() && !st.busy() && !st.playing() {
+                st.enqueue("build", &b.id);
+                start_next(st);
+                st.flash(&format!("{}: building its {} build", b.name, if v { "development" } else { "release" }), true);
             }
         }
         refresh(&app, st);
