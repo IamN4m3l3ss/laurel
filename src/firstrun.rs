@@ -150,13 +150,27 @@ pub fn ship_to_forks(l: &Laurel) {
         let shipped = read(&shipped_file);
         let mut written = shipped.clone();
         for (name, text) in offered {
+            let git = |args: &[&str], patch: &std::path::Path| std::process::Command::new("git").arg("-C").arg(&src).args(args).arg(patch).output().is_ok_and(|o| o.status.success());
             if shipped.lines().any(|n| n == name) {
+                // one shipped before that the fork's updates left behind (it applies neither way):
+                // this Laurel's text in its place, where that applies
+                let had = dir.join(name);
+                let kept = std::fs::read_to_string(&had).ok();
+                if kept.is_none_or(|k| k == text) || git(&["apply", "--check"], &had) || git(&["apply", "--check", "-R"], &had) {
+                    continue;
+                }
+                let tmp = dir.join(format!(".{name}.check"));
+                let _ = std::fs::write(&tmp, text);
+                if git(&["apply", "--check"], &tmp) || git(&["apply", "--check", "-R"], &tmp) {
+                    let _ = std::fs::write(&had, text);
+                }
+                let _ = std::fs::remove_file(&tmp);
                 continue;
             }
             let _ = std::fs::create_dir_all(&dir);
             let tmp = dir.join(format!(".{name}.check"));
             let _ = std::fs::write(&tmp, text);
-            let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&src).args(args).arg(&tmp).output().is_ok_and(|o| o.status.success());
+            let git = |args: &[&str]| git(args, &tmp);
             if git(&["apply", "--check"]) {
                 let _ = std::fs::write(dir.join(name), text);
                 written.push_str(&format!("{name}\n"));
@@ -212,6 +226,9 @@ mod tests {
         let (_, text) = LARP_PATCHES.iter().find(|(n, _)| *n == "mimalloc.patch").unwrap();
         assert!(text.contains("+#[cfg(not(feature = \"diagnostics\"))]\n+#[global_allocator]"));
         assert!(text.contains("+++ b/Cargo.lock") && text.contains("+name = \"mimalloc\"") && text.contains("+++ b/apps/larp/Cargo.toml"));
+        // the lockfile's new packages go before the next one by its name, not after a neighbour's
+        // version and checksum (those change with each of larp's dependency updates)
+        assert!(text.contains("+\n [[package]]\n name = \"log\"\n") && text.contains("+\n [[package]]\n name = \"nu-ansi-term\"\n"));
     }
 
     /// The faces fix changes xmem's two vkd3d patch files (vkd3d is rebuilt by Set up again), and

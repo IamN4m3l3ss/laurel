@@ -1,22 +1,17 @@
 larp on Linux: mimalloc as the layer allocator (release builds), in place of Wine's process heap,
 which keeps partly used 16 MB segments and grew by gigabytes an hour until the kernel ended the run.
+(Its hunks are anchored on lines that rarely change: the next package's name in Cargo.lock, not its
+version or checksum, so larp's dependency updates leave it applying.)
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 16bb215..ef0438e 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -220,6 +220,7 @@ dependencies = [
-  "larp-shader",
+@@ -221,3 +221,4 @@
   "larp-tracy",
   "memchr",
 + "mimalloc",
   "tracing",
-  "walkdir",
-  "windows-sys",
-@@ -355,6 +356,15 @@ version = "0.2.191"
- source = "registry+https://github.com/rust-lang/crates.io-index"
- checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
- 
+@@ -358,2 +359,11 @@
 +[[package]]
 +name = "libmimalloc-sys"
 +version = "0.1.49"
@@ -28,11 +23,7 @@ index 16bb215..ef0438e 100644
 +
  [[package]]
  name = "log"
- version = "0.4.35"
-@@ -389,6 +399,15 @@ version = "2.8.3"
- source = "registry+https://github.com/rust-lang/crates.io-index"
- checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
- 
+@@ -392,2 +402,11 @@
 +[[package]]
 +name = "mimalloc"
 +version = "0.1.52"
@@ -44,27 +35,17 @@ index 16bb215..ef0438e 100644
 +
  [[package]]
  name = "nu-ansi-term"
- version = "0.50.3"
 diff --git a/apps/larp/Cargo.toml b/apps/larp/Cargo.toml
-index 6f8bb5e..31c1d0d 100644
 --- a/apps/larp/Cargo.toml
 +++ b/apps/larp/Cargo.toml
-@@ -22,6 +22,7 @@ walkdir.workspace = true
- larp-tracy.workspace = true
- tracing.workspace = true
- windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+@@ -10,2 +10,3 @@
+ [dependencies]
 +mimalloc = { version = "0.1.52", default-features = false }
- 
- [features]
- # Debug-level logs and the debugging switches (frame capture, stack dumps,
+ larp-core.workspace = true
 diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
-index 55b1f0b..74f9b30 100644
 --- a/apps/larp/src/main.rs
 +++ b/apps/larp/src/main.rs
-@@ -3,6 +3,19 @@
- //! Every command reads the user's own files and writes only to stdout or to
- //! the user's cache directory (outside the repository).
- 
+@@ -6,1 +6,14 @@
 +/// The layer's own allocations, in a plain release build: mimalloc, which
 +/// takes memory from the system in segments of its own and gives freed
 +/// pages back. The process heap it replaces is Wine's on Linux, which
@@ -79,5 +60,3 @@ index 55b1f0b..74f9b30 100644
 +static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 +
  mod advisor;
- mod agility;
- mod census;
