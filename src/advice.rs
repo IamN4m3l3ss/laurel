@@ -81,6 +81,10 @@ fn mesa_libs_check() -> Vec<String> {
 
 /// The package that has a program (or one of Mesa's libraries), per distro family.
 fn package(program: &str, family: &str) -> Option<&'static str> {
+    // Microsoft's shader compiler: packaged by Arch; elsewhere its release from GitHub (install())
+    if program == "dxc" {
+        return (family == "arch").then_some("directx-shader-compiler");
+    }
     let row: [&str; 4] = match program {
         "libdrm" | "libdrm_amdgpu" => ["libdrm", "libdrm-dev", "libdrm-devel", "libdrm-devel"],
         "xcb" => ["libxcb", "libxcb1-dev", "libxcb-devel", "libxcb-devel"],
@@ -141,6 +145,9 @@ pub fn install(program: &str) -> String {
         }
         _ => {}
     }
+    if program == "dxc" && manager().and_then(|(_, f)| package("dxc", f)).is_none() {
+        return "dxc (Microsoft's DirectX shader compiler) is not installed. Get the Linux release from https://github.com/microsoft/DirectXShaderCompiler/releases, put its bin/dxc on your PATH, then try again.".into();
+    }
     match manager().and_then(|(cmd, f)| package(program, f).map(|p| (cmd, p))) {
         Some((cmd, pkg)) => format!("{program} is not installed. Run `{cmd} {pkg}` in a terminal, then try again."),
         None => format!("{program} is not installed. Install it with your distribution's package manager, then try again."),
@@ -155,6 +162,13 @@ pub fn missing(l: &crate::model::Laurel, b: &crate::model::Build) -> (Vec<String
     // (an exe of one's own is built elsewhere: no Rust needed for it, only for a runtime that is)
     let mut need: Vec<String> = if b.kind == "exe" { vec![] } else { ["git", "curl", "unzip", "tar", "cargo", "cargo-xwin"].map(String::from).to_vec() };
     let mut want: Vec<String> = vec!["zenity".into()];
+    // a build whose build script compiles HLSL with dxc (larp's replacement shaders), unless DXC names one
+    if b.kind == "repo" && std::env::var_os("DXC").is_none_or(|d| d.is_empty()) {
+        let src = l.source(b);
+        if crate::util::read(src.join("apps").join(crate::model::app_name(&src)).join("build.rs")).contains("\"DXC\"") {
+            need.push("dxc".into());
+        }
+    }
     match runtime::kind(l, b) {
         Kind::Xmem | Kind::Own => {
             // what the runtime's own setup.sh checks for (exact for any version or fork of it)
@@ -325,6 +339,9 @@ pub fn explain(lines: &[String]) -> Option<String> {
     }
     if text.contains("no game: write GAME=") {
         return Some("No game folder is set. Press Choose game folder on the main page (or set it in Settings → General), then try again.".into());
+    }
+    if text.contains("name the compiler in DXC") {
+        return Some(install("dxc"));
     }
     if text.contains("the runtime is not set up yet") || text.contains("no sdk: run") || text.contains("not built yet: run") && text.contains("setup.sh") {
         return Some("The runtime is not fully set up yet. On the main page, the Status panel (right) has a Runtime line (under Details when everything looked fine): press its Set up (or Set up again) button, then try again.".into());

@@ -631,6 +631,29 @@ pub fn pairs_for_test(l: &Laurel, b: &Build) -> Vec<String> {
     pairs(l, b)
 }
 
+/// The build prepares shaders and pipelines ahead (run.sh shaders, warm): VIctory and xmem do, a
+/// renamed fork may not (larp makes them as the game starts).
+pub fn has_prepare(l: &Laurel, b: &Build) -> bool {
+    let src = l.source(b);
+    b.kind == "xmem" || b.kind == "exe" || (model::has_command(&src, "Shaders") && model::has_command(&src, "Warm"))
+}
+
+/// A renamed fork reads its switches under its own name: VICTORY_X=… becomes LARP_X=…, with what
+/// run.sh sets under VICTORY_ names given too (the game folder, dxil.dll; the cache and data
+/// folders are among the pairs already). run.sh exports every NAME=value it is given.
+fn own_names(l: &Laurel, b: &Build, pairs: Vec<String>) -> Vec<String> {
+    let prefix = if b.kind == "repo" { model::switch_prefix(&l.source(b)) } else { "VICTORY_".to_string() };
+    if prefix == "VICTORY_" {
+        return pairs;
+    }
+    let mut out: Vec<String> = pairs.into_iter().map(|kv| match kv.strip_prefix("VICTORY_") { Some(rest) => format!("{prefix}{rest}"), None => kv }).collect();
+    if !l.cfg.game_dir.is_empty() {
+        out.insert(0, format!("{prefix}GAME_DIR={}", win(Path::new(&l.cfg.game_dir))));
+    }
+    out.insert(0, format!("{prefix}DXIL={}", win(runtime::root(l, b).join("deps/dxc/dxil.dll"))));
+    out
+}
+
 fn pairs(l: &Laurel, b: &Build) -> Vec<String> {
     // first, so a VICTORY_CACHE_DIR among the build's own values still wins
     let mut p = vec![format!("VICTORY_CACHE_DIR={}", win(l.cache(b)))];
@@ -740,7 +763,7 @@ XWIN_ACCEPT_LICENSE=true bash ./setup.sh"#,
         "build" if b.kind == "xmem" => Some(Cmd { argv: vec![x.join("build.sh").display().to_string()], env: vec![], cwd: x }),
         "build" => {
             let src = l.source(b);
-            let mut argv: Vec<String> = ["cargo", "xwin", "build", "--locked", "-p", "victory", "--target", "x86_64-pc-windows-msvc"].map(String::from).to_vec();
+            let mut argv: Vec<String> = ["cargo", "xwin", "build", "--locked", "-p", &model::app_name(&src), "--target", "x86_64-pc-windows-msvc"].map(String::from).to_vec();
             if model::has_diag(&src) {
                 argv.extend(["--profile", "diag", "--features", "diagnostics"].map(String::from));
             } else {
@@ -774,9 +797,11 @@ XWIN_ACCEPT_LICENSE=true bash ./setup.sh"#,
             env: vec![],
             cwd: util::home(),
         }),
+        // a build without them (larp makes its shaders as the game starts)
+        "shaders" | "warm" if !has_prepare(l, b) => None,
         "shaders" | "warm" => {
             let mut argv = vec![x.join("run.sh").display().to_string(), s(mode)];
-            argv.extend(pairs(l, b));
+            argv.extend(own_names(l, b, pairs(l, b)));
             if mode == "warm" && !used_list(l, b) {
                 argv.push(s("WARM_ALL=1"));
             }
@@ -784,11 +809,12 @@ XWIN_ACCEPT_LICENSE=true bash ./setup.sh"#,
         }
         "play" => {
             let mut argv = vec![x.join("run.sh").display().to_string(), s("play")];
-            argv.extend(pairs(l, b));
-            argv.extend(fg_pairs(l, b));
+            let mut p = pairs(l, b);
+            p.extend(fg_pairs(l, b));
             if b.display == "borderless" {
-                argv.push(s("VICTORY_FULLSCREEN=1"));
+                p.push(s("VICTORY_FULLSCREEN=1"));
             }
+            argv.extend(own_names(l, b, p));
             Some(Cmd { argv, env: base_env, cwd: x })
         }
         _ => None,
@@ -1355,6 +1381,10 @@ fn game_and_build(l: &Laurel, b: &Build, out: &mut Vec<CheckRow>) {
     } else {
         out.push(row("build", have, "Build", detail, if have { "Rebuild" } else { "Build" }));
     }
+    if !has_prepare(l, b) {
+        out.push(row("shaders", true, "Shaders", "made by the game as it starts (this build has no step for it ahead)".into(), ""));
+        return;
+    }
     let sh = have && shaders_ready(l, b);
     let earlier = std::fs::read_dir(l.cache(b).join("shaders")).map(|mut r| r.next().is_some()).unwrap_or(false);
     let (ok, detail) = if sh {
@@ -1795,5 +1825,72 @@ mod cache_tests {
         note_warm_line(&l, new, "83548 pipelines known, 3 made before (fp1/kept), 0 bad; 0 to make");
         assert_eq!(pipelines(&l, new).0, 83548);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod renamed_fork_tests {
+    use super::*;
+
+    /// A fork that renamed VIctory (larp): found in repos/, built as its own package, its switches
+    /// read under Laurel's names and given back under its own, and no shaders/warm steps it lacks.
+    #[test]
+    fn larp_style_fork() {
+        let home = std::env::temp_dir().join(format!("laurel-renamed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let src = home.join("repos/larp-amd");
+        std::fs::create_dir_all(src.join("apps/larp/src")).unwrap();
+        std::fs::create_dir_all(src.join("crates/larp-gpu/src")).unwrap();
+        std::fs::write(src.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(src.join(".larp-root"), "marker").unwrap();
+        std::fs::write(src.join("apps/larp/Cargo.toml"), "[package]\nname = \"larp\"\n").unwrap();
+        std::fs::write(src.join("apps/larp/src/main.rs"), "enum Command {\n    Inspect {\n    },\n    Run {\n    },\n    Config,\n}\n").unwrap();
+        std::fs::write(src.join("crates/larp-gpu/src/frame.rs"), "// How long a frame waits.\nlet ms = std::env::var(\"LARP_FRAME_INTERVAL_MS\").unwrap_or_else(|_| \"16\".into());\n").unwrap();
+        assert!(model::is_repo(&src));
+        assert_eq!(model::app_name(&src), "larp");
+        assert_eq!(model::bin_name(&src), "larp");
+        assert_eq!(model::switch_prefix(&src), "LARP_");
+        assert!(!model::has_command(&src, "Warm") && model::has_command(&src, "Run"));
+
+        let mut l = Laurel { home: home.clone(), cfg: Default::default() };
+        l.cfg.game_dir = "/games/dump".into();
+        assert_eq!(l.discover().len(), 1);
+        let b = l.cfg.builds[0].clone();
+        assert_eq!((b.kind.as_str(), b.name.as_str()), ("repo", "larp-amd"));
+        assert!(l.exe(&b).ends_with("target/x86_64-pc-windows-msvc/release/larp.exe"));
+        assert!(!has_prepare(&l, &b));
+
+        let cat = model::scan_catalog(&src, &home.join("catalog.json"));
+        let (doc, default, group) = &cat["VICTORY_FRAME_INTERVAL_MS"];
+        assert_eq!((doc.as_str(), default.as_str(), group.as_str()), ("How long a frame waits.", "16", "Graphics · frame"));
+
+        let out = own_names(&l, &b, vec!["VICTORY_CACHE_DIR=C:\\c".into(), "PREFIX=/p".into()]);
+        assert!(out.contains(&"LARP_CACHE_DIR=C:\\c".to_string()) && out.contains(&"PREFIX=/p".to_string()));
+        assert!(out.iter().any(|kv| kv.starts_with("LARP_GAME_DIR=")) && out.iter().any(|kv| kv.starts_with("LARP_DXIL=")));
+        assert!(!out.iter().any(|kv| kv.starts_with("VICTORY_")));
+        // a build command for its own package; none for the steps it does not have
+        let cmd = command(&l, &b, "build").unwrap();
+        assert!(cmd.argv.windows(2).any(|w| w == ["-p", "larp"]));
+        assert!(command(&l, &b, "warm").is_none());
+        // its build script compiles shaders with dxc: asked for when it is not installed
+        std::fs::write(src.join("apps/larp/build.rs"), "std::env::var_os(\"DXC\")").unwrap();
+        if !crate::advice::has("dxc") && std::env::var_os("DXC").is_none() {
+            assert!(crate::advice::missing(&l, &b).0.contains(&"dxc".to_string()));
+        }
+        assert!(crate::advice::explain(&["dxc (dxc) did not start: No such file or directory (os error 2); name the compiler in DXC".into()]).unwrap().contains("dxc"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// VIctory itself is unchanged: VICTORY_ names, its own package.
+    #[test]
+    fn victory_fork_keeps_its_names() {
+        let src = std::env::temp_dir().join(format!("laurel-victory-{}", std::process::id()));
+        std::fs::create_dir_all(src.join("apps/victory")).unwrap();
+        std::fs::write(src.join("Cargo.toml"), "").unwrap();
+        std::fs::write(src.join("apps/victory/Cargo.toml"), "").unwrap();
+        assert!(model::is_repo(&src));
+        assert_eq!((model::app_name(&src).as_str(), model::switch_prefix(&src).as_str()), ("victory", "VICTORY_"));
+        assert!(model::has_command(&src, "Warm"), "no main.rs to read: assumed there");
+        let _ = std::fs::remove_dir_all(&src);
     }
 }

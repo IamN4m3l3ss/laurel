@@ -329,20 +329,53 @@ impl Laurel {
     }
 }
 
-/// A repo Laurel can build: a Rust workspace with apps/victory (or a .victory-root marker).
-pub fn is_repo(d: &Path) -> bool {
-    d.join("Cargo.toml").exists() && (d.join("apps/victory/Cargo.toml").exists() || d.join(".victory-root").exists())
+/// What a fork calls the app: "victory", or the name a renamed fork gave it (larp: apps/larp, a
+/// .larp-root marker, crates/larp-*, larp.exe and LARP_* switches).
+pub fn app_name(src: &Path) -> String {
+    if src.join("apps/victory/Cargo.toml").exists() {
+        return "victory".into();
+    }
+    let mut names: Vec<String> = std::fs::read_dir(src)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().strip_prefix('.')?.strip_suffix("-root").map(String::from))
+        .filter(|n| !n.is_empty() && src.join("apps").join(n).join("Cargo.toml").exists())
+        .collect();
+    names.sort();
+    names.into_iter().next().unwrap_or_else(|| "victory".into())
 }
 
-/// The name of the app's binary: [[bin]] name in apps/victory/Cargo.toml, else the package name.
+/// The start of the switches the build reads: VICTORY_, or a renamed fork's (LARP_).
+pub fn switch_prefix(src: &Path) -> String {
+    format!("{}_", app_name(src).to_uppercase().replace('-', "_"))
+}
+
+/// The build's app has this subcommand (Shaders, Warm): a renamed fork may have left some out.
+pub fn has_command(src: &Path, name: &str) -> bool {
+    let text = read(src.join("apps").join(app_name(src)).join("src/main.rs"));
+    let Some(start) = text.find("enum Command") else { return true };
+    let body = &text[start..];
+    let body = &body[..body.find("\n}").unwrap_or(body.len())];
+    body.contains(&format!("\n    {name} {{")) || body.contains(&format!("\n    {name},"))
+}
+
+/// A repo Laurel can build: a Rust workspace with apps/victory (or a .victory-root marker), or a
+/// renamed fork's app (apps/<name> with a .<name>-root marker).
+pub fn is_repo(d: &Path) -> bool {
+    d.join("Cargo.toml").exists() && (d.join(".victory-root").exists() || d.join("apps").join(app_name(d)).join("Cargo.toml").exists())
+}
+
+/// The name of the app's binary: [[bin]] name in apps/<app>/Cargo.toml, else the app's name.
 pub fn bin_name(src: &Path) -> String {
-    let text = read(src.join("apps/victory/Cargo.toml"));
+    let app = app_name(src);
+    let text = read(src.join("apps").join(&app).join("Cargo.toml"));
     if let Some(i) = text.find("[[bin]]") {
         if let Some(c) = regex::Regex::new(r#"name\s*=\s*"([^"]+)""#).unwrap().captures(&text[i..]) {
             return c[1].to_string();
         }
     }
-    "victory".into()
+    app
 }
 
 pub fn has_diag(src: &Path) -> bool {
@@ -372,7 +405,8 @@ pub fn group_of(src: &Path, file: &Path) -> String {
     let rel = file.strip_prefix(src).unwrap_or(file);
     let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
     let krate = parts.get(1).map(String::as_str).unwrap_or("");
-    let area = match krate.trim_start_matches("victory-") {
+    let app = format!("{}-", app_name(src));
+    let area = match krate.trim_start_matches(app.as_str()) {
         "gpu" => "Graphics",
         "hle" => "System",
         "shader" => "Shaders",
@@ -418,8 +452,13 @@ pub fn scan_catalog(src: &Path, cache: &Path) -> BTreeMap<String, Switch> {
             return c.vars;
         }
     }
-    let var_re = regex::Regex::new(r#"var(?:_os)?\(\s*"(VICTORY_[A-Z0-9_]+)"\s*\)(?:[^;\n]{0,120}?unwrap_or(?:_else)?\(\s*(?:\|_\|\s*)?"([^"]*)")?"#).unwrap();
-    let mention_re = regex::Regex::new(r"`?(VICTORY_[A-Z0-9_]+)").unwrap();
+    // a renamed fork's switches (LARP_*) are kept under Laurel's names (VICTORY_*): the options know
+    // those; they get the fork's names back when the game starts (backend::own_names)
+    let prefix = switch_prefix(src);
+    let p = regex::escape(&prefix);
+    let var_re = regex::Regex::new(&format!(r#"var(?:_os)?\(\s*"({p}[A-Z0-9_]+)"\s*\)(?:[^;\n]{{0,120}}?unwrap_or(?:_else)?\(\s*(?:\|_\|\s*)?"([^"]*)")?"#)).unwrap();
+    let mention_re = regex::Regex::new(&format!(r"`?({p}[A-Z0-9_]+)")).unwrap();
+    let ours = |n: &str| format!("VICTORY_{}", &n[prefix.len()..]);
     let mut found: BTreeMap<String, Switch> = BTreeMap::new();
     let mut mentions: BTreeMap<String, String> = BTreeMap::new();
     for f in files {
@@ -427,7 +466,7 @@ pub fn scan_catalog(src: &Path, cache: &Path) -> BTreeMap<String, Switch> {
         let lines: Vec<&str> = text.lines().collect();
         for (i, line) in lines.iter().enumerate() {
             for c in var_re.captures_iter(line) {
-                let name = c[1].to_string();
+                let name = ours(&c[1]);
                 let default = c.get(2).map(|m| m.as_str().to_string()).unwrap_or_default();
                 let mut doc: Vec<String> = vec![];
                 let mut j = i as isize - 1;
@@ -452,9 +491,9 @@ pub fn scan_catalog(src: &Path, cache: &Path) -> BTreeMap<String, Switch> {
                     e.2 = group_of(src, &f);
                 }
             }
-            if line.trim_start().starts_with("//") && line.contains("VICTORY_") {
+            if line.trim_start().starts_with("//") && line.contains(prefix.as_str()) {
                 for m in mention_re.captures_iter(line) {
-                    mentions.entry(m[1].to_string()).or_insert_with(|| line.trim().trim_start_matches(['/', '!', ' ']).to_string());
+                    mentions.entry(ours(&m[1])).or_insert_with(|| line.trim().trim_start_matches(['/', '!', ' ']).to_string());
                 }
             }
         }

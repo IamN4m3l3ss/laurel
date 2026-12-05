@@ -1494,10 +1494,18 @@ fn finish_job(st: &mut State, ok: bool, message: String) {
                 }
                 let added = st.l.discover();
                 st.l.save();
+                if added_forks && added.is_empty() {
+                    // downloaded, but nothing Laurel can build in it: say so (it sat there silently before)
+                    let name = id.trim_end_matches('/').trim_end_matches(".git").rsplit('/').next().unwrap_or_default().to_string();
+                    let dir = st.l.home.join("repos").join(&name);
+                    if dir.is_dir() && !model::is_repo(&dir) {
+                        st.flash(&format!("Downloaded {name}, but it is not a build Laurel knows: no apps/<name>/Cargo.toml with a .<name>-root marker"), false);
+                    }
+                }
                 if added_forks {
                     firstrun::git_file_modes(&st.l);
                     firstrun::ship_to_forks(&st.l);
-                    let ids: Vec<String> = st.l.cfg.builds.iter().filter(|b| added.contains(&b.name)).map(|b| b.id.clone()).collect();
+                    let ids: Vec<String> = st.l.cfg.builds.iter().filter(|b| added.contains(&b.id)).map(|b| b.id.clone()).collect();
                     for id in ids {
                         if runtime::patches_pending(&st.l, &id) {
                             st.queue.push_back(("patches".into(), id));
@@ -2498,8 +2506,10 @@ fn wire(app: &App, s: &S) {
                         if !st.l.exe(&b).exists() {
                             st.enqueue("build", &b.id);
                         }
-                        st.enqueue("shaders", &b.id);
-                        st.enqueue("warm", &b.id);
+                        if backend::has_prepare(&st.l, &b) {
+                            st.enqueue("shaders", &b.id);
+                            st.enqueue("warm", &b.id);
+                        }
                     }
                 }
             }
