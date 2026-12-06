@@ -543,17 +543,32 @@ pub fn branches(src: &Path) -> (Vec<String>, String) {
     (list, current)
 }
 
-/// Switches a repo to a branch of its remote, following it from then on (updates pull it). Work in
-/// the repo is never thrown away: with local changes it stops and says so.
-pub fn branch_command(src: &Path, branch: &str) -> Cmd {
-    let body = r#"set -e
-if ! git diff --quiet || ! git diff --cached --quiet; then echo "this repo has local changes: commit or stash them first (nothing was switched)"; exit 1; fi
-echo "fetching $1"
-git fetch -q origin "$1"
-if git show-ref --verify --quiet "refs/heads/$1"; then git switch -q "$1"; git branch -q --set-upstream-to="origin/$1"; git merge -q --ff-only "origin/$1" || true
-else git switch -q -c "$1" --track "origin/$1"; fi
-echo "on $1 at $(git log -1 --format='%h %s')""#;
-    Cmd { argv: vec!["bash".into(), "-c".into(), body.into(), "laurel".into(), branch.into()], env: vec![], cwd: src.to_path_buf() }
+/// Switches a repo to a branch of its remote, following it from then on (updates pull it). Laurel's
+/// patches (`patches`, the build's ones on) come off for the switch and go back on after, as at an
+/// update; work of someone's own in the repo is never thrown away: with it the switch stops.
+pub fn branch_command(src: &Path, branch: &str, patches: Vec<String>) -> Cmd {
+    let body = format!(
+        r#"set -e
+{}
+branch=$1; shift
+for p in "$@"; do if git apply --check -R "$p" 2>/dev/null; then git apply -R "$p"; fi; done
+if ! git diff --quiet || ! git diff --cached --quiet; then
+  echo "this repo has local changes: commit or stash them first (nothing was switched)"
+  for p in "$@"; do apply_patch "$p" >/dev/null || true; done
+  exit 1
+fi
+echo "fetching $branch"
+if ! git fetch -q origin "$branch"; then for p in "$@"; do apply_patch "$p" >/dev/null || true; done; exit 1; fi
+if git show-ref --verify --quiet "refs/heads/$branch"; then git switch -q "$branch"; git branch -q --set-upstream-to="origin/$branch"; git merge -q --ff-only "origin/$branch" || true
+else git switch -q -c "$branch" --track "origin/$branch"; fi
+for p in "$@"; do apply_patch "$p"; done
+drop_merged_off
+echo "on $branch at $(git log -1 --format='%h %s')""#,
+        runtime::APPLY_PATCH
+    );
+    let mut argv: Vec<String> = vec!["bash".into(), "-c".into(), body, "laurel".into(), branch.into()];
+    argv.extend(patches);
+    Cmd { argv, env: vec![], cwd: src.to_path_buf() }
 }
 
 // ----------------------------------------------------------------------------- frame gen
@@ -1536,7 +1551,7 @@ mod branch_tests {
         assert!(branches(&clone).0.contains(&"feature".to_string()), "{:?}", branches(&clone).0);
         // switch: followed from then on
         let run = |c: Cmd| Command::new(&c.argv[0]).args(&c.argv[1..]).current_dir(&c.cwd).output().unwrap();
-        assert!(run(branch_command(&clone, "feature")).status.success());
+        assert!(run(branch_command(&clone, "feature", vec![])).status.success());
         assert_eq!(branches(&clone).1, "feature");
         assert_eq!(std::fs::read_to_string(clone.join("a")).unwrap(), "2");
         std::fs::write(work.join("a"), "3").unwrap();
@@ -1545,9 +1560,22 @@ mod branch_tests {
         assert_eq!(check_update(&clone).map(|u| (u.0, u.2)), Some((1, false)), "one new commit on feature, not of the runtime");
         assert!(runtime_file("patches/vkd3d.patch") && runtime_file("run.sh") && runtime_file("tools/play-wine.sh"));
         assert!(!runtime_file("crates/victory-gpu/src/um.rs") && !runtime_file("build.sh") && !runtime_file("README.md"));
+        // a Laurel patch applied in the repo is not someone's change: off for the switch, on after
+        std::fs::write(clone.join("b"), "x\n").unwrap();
+        git(&clone, &["add", "b"]);
+        git(&clone, &["commit", "-qm", "b"]);
+        let patch = dir.join("p.patch");
+        std::fs::write(&patch, "--- a/b\n+++ b/b\n@@ -1 +1,2 @@\n x\n+laurel\n").unwrap();
+        git(&clone, &["apply", patch.to_str().unwrap()]);
+        git(&work, &["checkout", "-q", "main"]);
+        git(&clone, &["branch", "-q", "--set-upstream-to=origin/feature"]);
+        let o = run(branch_command(&clone, "feature", vec![patch.display().to_string()]));
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+        assert_eq!(std::fs::read_to_string(clone.join("b")).unwrap(), "x\nlaurel\n", "the patch is on again");
+        git(&clone, &["checkout", "-q", "b"]);
         // local changes: no switch, and they stay
         std::fs::write(clone.join("a"), "mine").unwrap();
-        let o = run(branch_command(&clone, "main"));
+        let o = run(branch_command(&clone, "main", vec![]));
         assert!(!o.status.success() && String::from_utf8_lossy(&o.stdout).contains("local changes"));
         assert_eq!(std::fs::read_to_string(clone.join("a")).unwrap(), "mine");
         let _ = std::fs::remove_dir_all(&dir);

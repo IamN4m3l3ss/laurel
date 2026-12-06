@@ -1365,7 +1365,11 @@ fn start_next(st: &mut State) {
         }
         "branch" => {
             let (bid, branch) = id.split_once('\t').unwrap_or((&id, ""));
-            l.cfg.builds.iter().find(|b| b.id == bid).map(|b| backend::branch_command(&l.source(b), branch))
+            l.cfg.builds.iter().find(|b| b.id == bid).map(|b| {
+                let mut c = backend::branch_command(&l.source(b), branch, runtime::enabled_patches(l, &b.id));
+                c.env.push(("LAUREL_OFF_PRS".into(), runtime::off_prs(l, &b.id)));
+                c
+            })
         }
         "selfupdate" => {
             let url = st.updates.lock().unwrap().get("laurel").and_then(|(_, s)| s.get(1).cloned()).unwrap_or_default();
