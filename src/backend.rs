@@ -903,14 +903,22 @@ impl HudInfo {
     pub fn of(l: &Laurel, b: &Build) -> HudInfo {
         let v = |k: &str| b.values.get(k).map(String::as_str).filter(|x| !x.is_empty());
         let fsr = v("VICTORY_FSR_4K");
-        let upscaling = crate::options::FSR.iter().find(|(_, x)| *x == fsr).map(|(label, _)| crate::options::fsr_label(label)).unwrap_or_else(|| "the game's".into());
-        // the output: Resolution (VICTORY_OUTPUT), else 4K, the game's (and FSR's) default
-        let (ow, oh) = v("VICTORY_OUTPUT").and_then(|o| o.split_once('x')).and_then(|(w, h)| Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?))).unwrap_or((3840.0, 2160.0));
+        let mut upscaling = crate::options::FSR.iter().find(|(_, x)| *x == fsr).map(|(label, _)| crate::options::fsr_label(label)).unwrap_or_else(|| "the game's".into());
+        // larp's: its upscaler with the render scale ("fsr:0.58"), Resolution in VICTORY_RESOLUTION
+        let larp = v("VICTORY_UPSCALER").filter(|_| fsr.is_none());
+        let larp_scale = larp.and_then(|u| u.split_once(':')).and_then(|(_, x)| x.parse::<f64>().ok());
+        if let Some(u) = larp {
+            let labels = crate::options::def("larp-upscaler").and_then(|d| if let crate::options::Kind::Choice(list) = d.kind { list.iter().find(|(_, x)| *x == Some(u)).map(|(label, _)| label.to_string()) } else { None });
+            upscaling = labels.unwrap_or_else(|| u.to_uppercase()).replace("Off (the game's own)", "the game's");
+        }
+        // the output: Resolution (VICTORY_OUTPUT, larp's VICTORY_RESOLUTION), else 4K, the game's (and FSR's) default
+        let (ow, oh) = v("VICTORY_OUTPUT").or(v("VICTORY_RESOLUTION")).and_then(|o| o.split_once('x')).and_then(|(w, h)| Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?))).unwrap_or((3840.0, 2160.0));
         // rendered at: FSR's preset scale, else the game's own upscaler at its render scale (2/3)
         let scale = match fsr.map(|x| x.trim_start_matches("3:")) {
             Some("quality") => 1.0 / 1.5,
             Some("balanced") => 1.0 / 1.7,
             Some("performance") => 0.5,
+            _ if larp_scale.is_some() => larp_scale.unwrap_or(1.0),
             _ => v("VICTORY_RENDER_SCALE").and_then(|x| x.parse::<f64>().ok()).unwrap_or(2.0 / 3.0),
         };
         let cap_v = v("VICTORY_FRAME_INTERVAL_MS");
@@ -921,7 +929,8 @@ impl HudInfo {
             fg: if runtime::fsr_fg_on(b) { 2 } else if b.fg > 1 && lsfg_status(l).0 { b.fg } else { 0 },
             fsr_fg: runtime::fsr_fg_on(b),
             upscaling,
-            render: format!("{}x{}", (ow * scale).round(), (oh * scale).round()),
+            // larp's render size goes to the nearest multiple of 16 pixels
+            render: if larp_scale.is_some() { format!("{}x{}", (ow * scale / 16.0).round() * 16.0, (oh * scale / 16.0).round() * 16.0) } else { format!("{}x{}", (ow * scale).round(), (oh * scale).round()) },
             output: format!("{ow}x{oh}"),
             cap,
             build: b.name.clone(),
@@ -1930,6 +1939,14 @@ mod renamed_fork_tests {
         assert!(l.exe(&b).ends_with("target/x86_64-pc-windows-msvc/release/larp.exe"));
         assert!(!has_prepare(&l, &b));
         assert!(!book_auto(&l, &b), "larp has no pipeline book");
+        // the overlay says larp's upscaler, its output and its render size (to 16 pixels, as larp)
+        let mut hb = b.clone();
+        hb.values.insert("VICTORY_UPSCALER".into(), "fsr:0.58".into());
+        hb.values.insert("VICTORY_RESOLUTION".into(), "2560x1440".into());
+        let hud = HudInfo::of(&l, &hb);
+        assert_eq!((hud.upscaling.as_str(), hud.render.as_str(), hud.output.as_str()), ("FSR Balanced", "1488x832", "2560x1440"));
+        hb.values.insert("VICTORY_UPSCALER".into(), "off".into());
+        assert_eq!(HudInfo::of(&l, &hb).upscaling, "the game's");
         // a diag build (the diagnostics feature) is not played: Build makes the release one
         std::fs::write(src.join("Cargo.toml"), "[workspace]\n[profile.diag]\ninherits = \"release\"\n").unwrap();
         let diag = src.join("target/x86_64-pc-windows-msvc/diag/larp.exe");
