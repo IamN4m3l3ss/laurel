@@ -903,20 +903,39 @@ impl HudInfo {
     pub fn of(l: &Laurel, b: &Build) -> HudInfo {
         let v = |k: &str| b.values.get(k).map(String::as_str).filter(|x| !x.is_empty());
         let fsr = v("VICTORY_FSR_4K");
-        let upscaling = crate::options::FSR.iter().find(|(_, x)| *x == fsr).map(|(label, _)| crate::options::fsr_label(label)).unwrap_or_else(|| "the game's".into());
-        // the output: Resolution (VICTORY_OUTPUT), else 4K, the game's (and FSR's) default
-        let (ow, oh) = v("VICTORY_OUTPUT").and_then(|o| o.split_once('x')).and_then(|(w, h)| Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?))).unwrap_or((3840.0, 2160.0));
-        // rendered at: FSR's preset scale, else the game's own upscaler at its render scale (2/3)
+        let larp_up = v("VICTORY_UPSCALER");
+        let upscaling = if let Some(u) = larp_up {
+            format!("{} ({})", u.split(':').next().unwrap_or(u).to_uppercase(), u.split(':').nth(1).unwrap_or("auto"))
+        } else {
+            crate::options::FSR.iter().find(|(_, x)| *x == fsr).map(|(label, _)| crate::options::fsr_label(label)).unwrap_or_else(|| "the game's".into())
+        };
+        // the output: Resolution (VICTORY_OUTPUT or larp's VICTORY_RESOLUTION), else 4K, the game's (and FSR's) default
+        let (ow, oh) = v("VICTORY_OUTPUT")
+            .or_else(|| v("VICTORY_RESOLUTION"))
+            .and_then(|o| o.split_once('x'))
+            .and_then(|(w, h)| Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?)))
+            .unwrap_or((3840.0, 2160.0));
+        // rendered at: FSR's preset scale, else larp's VICTORY_UPSCALER scale, else the game's own upscaler at its render scale (2/3)
+        let larp_scale = larp_up.and_then(|u| u.split(':').nth(1)).and_then(|s| match s {
+            "quality" => Some(1.0 / 1.5),
+            "balanced" => Some(1.0 / 1.7),
+            "performance" => Some(0.5),
+            other => other.parse::<f64>().ok(),
+        });
         let scale = match fsr.map(|x| x.trim_start_matches("3:")) {
             Some("quality") => 1.0 / 1.5,
             Some("balanced") => 1.0 / 1.7,
             Some("performance") => 0.5,
-            _ => v("VICTORY_RENDER_SCALE").and_then(|x| x.parse::<f64>().ok()).unwrap_or(2.0 / 3.0),
+            _ => larp_scale.or_else(|| v("VICTORY_RENDER_SCALE").and_then(|x| x.parse::<f64>().ok())).unwrap_or(2.0 / 3.0),
         };
         let cap_v = v("VICTORY_FRAME_INTERVAL_MS");
-        let cap = crate::options::def("VICTORY_FRAME_INTERVAL_MS")
-            .and_then(|d| if let crate::options::Kind::Choice(list) = d.kind { list.iter().find(|(_, x)| *x == cap_v).map(|(label, _)| label.to_string()) } else { None })
-            .unwrap_or_else(|| cap_v.map(|ms| format!("{ms} ms")).unwrap_or_default());
+        let cap = if let Some(fps) = v("VICTORY_FRAME_RATE") {
+            format!("{fps} fps")
+        } else {
+            crate::options::def("VICTORY_FRAME_INTERVAL_MS")
+                .and_then(|d| if let crate::options::Kind::Choice(list) = d.kind { list.iter().find(|(_, x)| *x == cap_v).map(|(label, _)| label.to_string()) } else { None })
+                .unwrap_or_else(|| cap_v.map(|ms| format!("{ms} ms")).unwrap_or_default())
+        };
         HudInfo {
             fg: if runtime::fsr_fg_on(b) { 2 } else if b.fg > 1 && lsfg_status(l).0 { b.fg } else { 0 },
             fsr_fg: runtime::fsr_fg_on(b),
