@@ -3113,6 +3113,36 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         return Ok(());
     }
+    // laurel --play [build]: direct-launch a build (or the current one) without opening the GUI
+    if args.get(1).map(String::as_str) == Some("--play") {
+        let l = Laurel::load();
+        let target = args.get(2).map(String::as_str);
+        let b = match target {
+            Some(name) => l.cfg.builds.iter().find(|b| b.id == name || b.name == name).cloned(),
+            None => l.current().cloned(),
+        };
+        let Some(b) = b else {
+            eprintln!("laurel --play: build not found");
+            std::process::exit(1);
+        };
+        if !l.cfg.game_dir.is_empty() {
+            backend::set_conf_at(&runtime::root(&l, &b), "GAME", Some(&l.cfg.game_dir));
+        }
+        for u in backend::stop_stale_scopes(&l) {
+            eprintln!("stopped {u}, left over from an earlier run");
+        }
+        match backend::launch(&l, &b) {
+            Ok((mut child, log)) => {
+                println!("laurel: launched {} (log: {})", b.name, log.display());
+                let code = child.wait().map(|s| s.code().unwrap_or(0)).unwrap_or(1);
+                std::process::exit(code);
+            }
+            Err(e) => {
+                eprintln!("laurel --play: could not start: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     // laurel --click-test <dir> <width> <height> "<steps>": plays mouse steps on the window without a
     // display (scroll:x,y,dy · click:x,y · move:x,y · wait:ms · shot:name), saving a picture per shot, and prints what
     // Laurel's log got: to reproduce a click that is lost
