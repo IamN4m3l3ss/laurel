@@ -208,6 +208,8 @@ export component App inherits Window {
     in property <[string]> b-branches;
     in property <string> laurel-log;
     in property <int> b-branch-index;
+    // the branch the repo is on, shown while a search leaves it out of the list
+    in property <string> b-branch-current;
     in-out property <string> b-exe;
     in property <string> b-detail;
     in property <bool> build-removable;
@@ -264,6 +266,7 @@ export component App inherits Window {
     callback logs-tab(int);
     callback open-folder(string);
     callback build-branch(int);
+    callback branch-search(string);
     callback build-diag(bool);
     callback build-pr(string);
     callback logs-copy();
@@ -669,7 +672,7 @@ export component App inherits Window {
             if !b-own-exe: Row { label: "Source"; note: "The repo folder"; Field { width: 300px; y: (parent.height - self.height) / 2; text <=> b-source; } }
             if b-branches.length > 0: Row {
                 label: "Branch"; note: "Updates follow it";
-                Select { width: 300px; y: (parent.height - self.height) / 2; choices: b-branches; index: b-branch-index; enabled: !busy && !playing; chosen(i) => { build-branch(i); } }
+                Select { width: 300px; list-width: 380px; y: (parent.height - self.height) / 2; choices: b-branches; index: b-branch-index; enabled: !busy && !playing; searchable: true; shown: b-branch-current; chosen(i) => { build-branch(i); } searched(t) => { branch-search(t); } }
             }
             if b-has-diag: Row {
                 label: "Development build"; note: "Its diag build: extra checks and logs for bug reports, much slower in play";

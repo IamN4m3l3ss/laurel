@@ -142,75 +142,6 @@ export global UiLog {
     callback event(string);
 }
 
-export component Select inherits Rectangle {
-    // a caption inside, before the choice ("BUILD xmem"): what the list is, where no label fits
-    in property <string> label;
-    in property <string> tip;
-    in property <[string]> choices;
-    in-out property <int> index;
-    in property <bool> enabled: true;
-    in property <length> list-width: root.width;
-    callback chosen(int);
-    height: 30px;
-    min-width: 120px;
-    border-radius: 8px;
-    background: ta.has-hover && enabled ? Theme.card-hi.mix(Theme.text, 0.93) : Theme.base;
-    border-width: 1px;
-    border-color: popup-open ? Theme.accent : Theme.border;
-    opacity: enabled ? 1 : 0.5;
-    property <bool> popup-open: false;
-    HorizontalLayout {
-        padding-left: 10px; padding-right: 6px; spacing: 6px;
-        if root.label != "": Text { text: root.label; vertical-alignment: center; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; color: Theme.muted; }
-        Text {
-            text: root.index >= 0 && root.index < root.choices.length ? root.choices[root.index] : "";
-            vertical-alignment: center; overflow: elide; font-size: Theme.normal; color: Theme.text;
-            horizontal-stretch: 1;
-        }
-        Icon { source: @image-url("icons/chevron.svg"); tint: Theme.muted; y: (parent.height - self.height) / 2; }
-    }
-    ta := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => { UiLog.event("list opened at \{root.index}: " + (root.index >= 0 && root.index < root.choices.length ? root.choices[root.index] : "")); popup.show(); }
-    }
-    if root.tip != "": Tooltip {
-        Rectangle {
-            background: Theme.base; border-radius: 6px; border-width: 1px; border-color: Theme.border;
-            drop-shadow-blur: 8px; drop-shadow-color: #0006;
-            HorizontalLayout {
-                padding-left: 9px; padding-right: 9px; padding-top: 5px; padding-bottom: 5px;
-                Text { text: root.tip; color: Theme.text; font-size: Theme.small; }
-            }
-        }
-    }
-    popup := PopupWindow {
-        x: 0; y: root.height + 2px;
-        width: root.list-width;
-        Rectangle {
-            background: Theme.base; border-radius: 8px; border-width: 1px; border-color: Theme.border;
-            drop-shadow-blur: 12px; drop-shadow-color: #0008;
-            VerticalLayout {
-                padding: 4px;
-                for c[i] in root.choices: Rectangle {
-                    height: 28px; border-radius: 6px;
-                    background: ita.has-hover ? Theme.accent-soft : transparent;
-                    HorizontalLayout {
-                        padding-left: 8px; padding-right: 8px;
-                        Text {
-                            text: c; vertical-alignment: center; font-size: Theme.normal;
-                            color: i == root.index ? Theme.accent : Theme.text;
-                            font-weight: i == root.index ? 700 : 400;
-                        }
-                    }
-                    // only reports the choice: Laurel sets the index (keeping it bound to the row's value)
-                    ita := TouchArea { mouse-cursor: pointer; clicked => { UiLog.event("list item \{i} clicked: " + c); root.chosen(i); } }
-                }
-            }
-        }
-    }
-}
-
 export component Field inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder;
@@ -219,6 +150,7 @@ export component Field inherits Rectangle {
     in property <bool> has-icon: false;
     callback edited(string);   // on every change
     callback accepted(string); // Enter or leaving the field
+    forward-focus: input;
     height: 30px;
     min-width: 120px;
     border-radius: 8px;
@@ -249,6 +181,106 @@ export component Field inherits Rectangle {
             if root.text == "" && !input.has-focus: Text {
                 text: root.placeholder; color: Theme.muted; font-size: Theme.normal;
                 vertical-alignment: center; height: parent.height; overflow: elide; width: parent.width;
+            }
+        }
+    }
+}
+
+export component Select inherits Rectangle {
+    // a caption inside, before the choice ("BUILD xmem"): what the list is, where no label fits
+    in property <string> label;
+    in property <string> tip;
+    in property <[string]> choices;
+    in-out property <int> index;
+    in property <bool> enabled: true;
+    in property <length> list-width: root.width;
+    // a long list (a repo's branches): a search field over it, which Laurel filters the choices by
+    in property <bool> searchable: false;
+    // what the closed list shows where the choice is filtered out of `choices` (empty: the choice)
+    in property <string> shown;
+    callback chosen(int);
+    callback searched(string);
+    height: 30px;
+    min-width: 120px;
+    border-radius: 8px;
+    background: ta.has-hover && enabled ? Theme.card-hi.mix(Theme.text, 0.93) : Theme.base;
+    border-width: 1px;
+    border-color: popup-open ? Theme.accent : Theme.border;
+    opacity: enabled ? 1 : 0.5;
+    property <bool> popup-open: false;
+    HorizontalLayout {
+        padding-left: 10px; padding-right: 6px; spacing: 6px;
+        if root.label != "": Text { text: root.label; vertical-alignment: center; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; color: Theme.muted; }
+        Text {
+            text: root.shown != "" ? root.shown : root.index >= 0 && root.index < root.choices.length ? root.choices[root.index] : "";
+            vertical-alignment: center; overflow: elide; font-size: Theme.normal; color: Theme.text;
+            horizontal-stretch: 1;
+        }
+        Icon { source: @image-url("icons/chevron.svg"); tint: Theme.muted; y: (parent.height - self.height) / 2; }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            UiLog.event("list opened at \{root.index}: " + (root.index >= 0 && root.index < root.choices.length ? root.choices[root.index] : ""));
+            // a search starts afresh at each opening
+            if root.searchable { root.searched(""); }
+            popup.show();
+        }
+    }
+    if root.tip != "": Tooltip {
+        Rectangle {
+            background: Theme.base; border-radius: 6px; border-width: 1px; border-color: Theme.border;
+            drop-shadow-blur: 8px; drop-shadow-color: #0006;
+            HorizontalLayout {
+                padding-left: 9px; padding-right: 9px; padding-top: 5px; padding-bottom: 5px;
+                Text { text: root.tip; color: Theme.text; font-size: Theme.small; }
+            }
+        }
+    }
+    popup := PopupWindow {
+        x: 0; y: root.height + 2px;
+        width: root.list-width;
+        // typing in the search field keeps it open; a choice closes it (below)
+        close-policy: close-on-click-outside;
+        // the search field has the keys as soon as the list opens
+        forward-focus: search;
+        Rectangle {
+            background: Theme.base; border-radius: 8px; border-width: 1px; border-color: Theme.border;
+            drop-shadow-blur: 12px; drop-shadow-color: #0008;
+            VerticalLayout {
+                padding: 4px; spacing: root.searchable ? 4px : 0px;
+                search := Field {
+                    visible: root.searchable;
+                    height: root.searchable ? 30px : 0px;
+                    placeholder: "Search…";
+                    icon: @image-url("icons/search.svg"); has-icon: true;
+                    edited(t) => { root.searched(t); }
+                }
+                if root.searchable && root.choices.length == 0: Text {
+                    text: "Nothing matches"; color: Theme.muted; font-size: Theme.normal; height: 28px; vertical-alignment: center;
+                }
+                // at most 13 rows tall; more scroll
+                Flickable {
+                    height: min(root.choices.length * 28px, 364px);
+                    content-width: self.width;
+                    content-height: root.choices.length * 28px;
+                for c[i] in root.choices: Rectangle {
+                    x: 0; y: i * 28px; width: parent.width;
+                    height: 28px; border-radius: 6px;
+                    background: ita.has-hover ? Theme.accent-soft : transparent;
+                    HorizontalLayout {
+                        padding-left: 8px; padding-right: 8px;
+                        Text {
+                            text: c; vertical-alignment: center; font-size: Theme.normal; overflow: elide;
+                            color: i == root.index ? Theme.accent : Theme.text;
+                            font-weight: i == root.index ? 700 : 400;
+                        }
+                    }
+                    // only reports the choice: Laurel sets the index (keeping it bound to the row's value)
+                    ita := TouchArea { mouse-cursor: pointer; clicked => { UiLog.event("list item \{i} clicked: " + c); root.chosen(i); popup.close(); } }
+                }
+                }
             }
         }
     }

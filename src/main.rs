@@ -99,8 +99,13 @@ struct State {
     sizing: bool,
     /// The command that installs what is missing (the banner's Copy).
     deps_cmd: String,
-    /// The selected build's branches, as offered.
+    /// The selected build's branches, as offered (those the branch search matches), and all of them
+    /// with the one the repo is on.
     branch_list: Vec<String>,
+    branch_all: Vec<String>,
+    branch_current: String,
+    /// What the branch list's search field holds (empty: every branch).
+    branch_search: String,
     /// Laurel's own log lines.
     laurel_lines: VecDeque<String>,
 }
@@ -1216,7 +1221,21 @@ fn build_patch_rows(st: &mut State) -> (String, Vec<Opt>) {
     (b.name, rows)
 }
 
+/// The branches the search matches (all with an empty one), in the list, the repo's own marked.
+fn show_branches(app: &App, st: &mut State) {
+    st.branch_list = branch_matches(&st.branch_all, &st.branch_search);
+    app.set_b_branch_index(st.branch_list.iter().position(|b| *b == st.branch_current).map_or(-1, |i| i as i32));
+    app.set_b_branches(model(st.branch_list.iter().map(ss).collect()));
+}
+
+/// Branches whose name holds every word of `search`, case aside ("fix rt" finds fix/rt-shadows).
+fn branch_matches(all: &[String], search: &str) -> Vec<String> {
+    let words: Vec<String> = search.split_whitespace().map(str::to_lowercase).collect();
+    all.iter().filter(|b| { let b = b.to_lowercase(); words.iter().all(|w| b.contains(w.as_str())) }).cloned().collect()
+}
+
 fn refresh_builds(app: &App, st: &mut State) {
+    let mut branches = None;
     let l = &st.l;
     let ups = st.updates.lock().unwrap().clone();
     let items: Vec<Item> = l
@@ -1258,9 +1277,8 @@ fn refresh_builds(app: &App, st: &mut State) {
         app.set_b_exe(ss(&x.exe));
         // its branches (a repo of its own: xmem's runtime follows main)
         let (list, current) = if x.kind == "repo" && Path::new(&x.source).join(".git").exists() { backend::branches(Path::new(&x.source)) } else { (vec![], String::new()) };
-        app.set_b_branch_index(list.iter().position(|b| *b == current).unwrap_or(0) as i32);
-        app.set_b_branches(model(list.iter().map(ss).collect()));
-        st.branch_list = list;
+        app.set_b_branch_current(ss(&current));
+        branches = Some((list, current));
         let cloned = x.kind == "repo" && Path::new(&x.source).starts_with(l.home.join("repos")) && Path::new(&x.source).symlink_metadata().is_ok_and(|m| m.is_dir()) && !Path::new(&x.source).parent().is_some_and(|p| p != l.home.join("repos"));
         app.set_build_removable(x.kind != "xmem");
         app.set_remove_confirm(ss(if cloned { "Click again: remove and delete the clone" } else { "Click again to remove" }));
@@ -1268,6 +1286,11 @@ fn refresh_builds(app: &App, st: &mut State) {
         app.set_b_own_exe(x.kind == "exe");
         app.set_b_has_diag(x.kind == "repo" && model::has_diag(&l.source(x)));
         app.set_b_diag(x.diag);
+    }
+    if let Some((list, current)) = branches {
+        st.branch_all = list;
+        st.branch_current = current;
+        show_branches(app, st);
     }
     let (pname, prows) = build_patch_rows(st);
     app.set_patches_of(ss(pname));
@@ -2810,6 +2833,10 @@ fn wire(app: &App, s: &S) {
         }
         refresh(&app, st);
     });
+    cb!(on_branch_search, |st, app, text: slint::SharedString| {
+        st.branch_search = text.to_string();
+        show_branches(&app, st);
+    });
     cb!(on_build_branch, |st, app, i: i32| {
         if let (Some(b), Some(branch)) = (st.l.cfg.builds.get(st.sel).cloned(), st.branch_list.get(i as usize).cloned()) {
             if !st.busy() && !st.playing() {
@@ -3032,6 +3059,9 @@ fn new_state() -> State {
         sizing: false,
         deps_cmd: String::new(),
         branch_list: vec![],
+        branch_all: vec![],
+        branch_current: String::new(),
+        branch_search: String::new(),
         laurel_lines: VecDeque::new(),
         leftovers: vec![],
         leftovers_note: "Look for old logs, crash dumps, what removed builds left, and old setups' prefixes and folders.".into(),
@@ -3114,7 +3144,7 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
     // laurel --click-test <dir> <width> <height> "<steps>": plays mouse steps on the window without a
-    // display (scroll:x,y,dy · click:x,y · move:x,y · wait:ms · shot:name), saving a picture per shot, and prints what
+    // display (scroll:x,y,dy · click:x,y · move:x,y · type:text · wait:ms · shot:name), saving a picture per shot, and prints what
     // Laurel's log got: to reproduce a click that is lost
     if args.get(1).map(String::as_str) == Some("--click-test") {
         use slint::platform::{PointerEventButton, WindowEvent};
@@ -3161,6 +3191,13 @@ fn main() -> Result<(), slint::PlatformError> {
                     win.dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(x, y) });
                 }
                 "wait" => std::thread::sleep(Duration::from_millis(v.parse().unwrap_or(0))),
+                // type:text types into what has focus
+                "type" => {
+                    for c in v.chars() {
+                        win.dispatch_event(WindowEvent::KeyPressed { text: c.into() });
+                        win.dispatch_event(WindowEvent::KeyReleased { text: c.into() });
+                    }
+                }
                 "shot" => headless::render(&win, w, h, &dir.join(format!("{v}.png")).display().to_string()),
                 _ => {}
             }
@@ -3286,6 +3323,15 @@ mod tests {
     use super::*;
 
     /// A renamed fork's switches are shown and taken under its own names, kept under Laurel's.
+    #[test]
+    fn branch_search_matches_words() {
+        let all: Vec<String> = ["main", "linux-test", "fix/RT-shadows", "feature/linux-audio"].map(String::from).to_vec();
+        assert_eq!(branch_matches(&all, ""), all);
+        assert_eq!(branch_matches(&all, "LINUX"), vec!["linux-test", "feature/linux-audio"]);
+        assert_eq!(branch_matches(&all, "fix rt"), vec!["fix/RT-shadows"]);
+        assert!(branch_matches(&all, "nothing").is_empty());
+    }
+
     #[test]
     fn switch_names_follow_the_fork() {
         assert_eq!(shown_name("LARP_", "VICTORY_LOG"), "LARP_LOG");
